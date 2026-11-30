@@ -6,6 +6,7 @@ package stage3
 
 import (
 	"context"
+	"fmt"
 	"math"
 
 	"github.com/cloudwego/eino/components/embedding"
@@ -46,6 +47,8 @@ func BuildStore(ctx context.Context, chunks []Chunk, emb embedding.Embedder, bat
 		for j, v := range vecs {
 			if store.Dim == 0 {
 				store.Dim = len(v)
+			} else if len(v) != store.Dim {
+				return nil, fmt.Errorf("embedding 维度不一致：首批 %d 维，第 %d 块 %d 维（请确认全程使用同一 embedding 模型）", store.Dim, i+j, len(v))
 			}
 			store.Items = append(store.Items, VecChunk{Chunk: chunks[i+j], Vector: v})
 		}
@@ -54,12 +57,16 @@ func BuildStore(ctx context.Context, chunks []Chunk, emb embedding.Embedder, bat
 }
 
 // Search 按余弦相似度返回 Top-K。
-func (s *InMemoryStore) Search(queryVec []float64, k int) []Scored {
+// 查询向量维度必须与建库时的 Dim 一致，否则余弦相似度会静默算错。
+func (s *InMemoryStore) Search(queryVec []float64, k int) ([]Scored, error) {
+	if len(queryVec) != s.Dim {
+		return nil, fmt.Errorf("查询向量维度 %d 与索引维度 %d 不一致（请确认查询与建库使用同一 embedding 模型）", len(queryVec), s.Dim)
+	}
 	scored := make([]Scored, 0, len(s.Items))
 	for _, item := range s.Items {
 		scored = append(scored, Scored{Chunk: item.Chunk, Score: cosine(queryVec, item.Vector)})
 	}
-	return topK(scored, k)
+	return topK(scored, k), nil
 }
 
 func cosine(a, b []float64) float64 {

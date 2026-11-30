@@ -31,7 +31,7 @@ func VectorRetrieve(ctx context.Context, emb embedding.Embedder, store *InMemory
 	if err != nil || len(vecs) == 0 {
 		return nil, err
 	}
-	return store.Search(vecs[0], k), nil
+	return store.Search(vecs[0], k)
 }
 
 // BM25Retriever 纯 Go BM25（中文单字 + 相邻两字组合，不依赖分词库）。
@@ -103,7 +103,10 @@ func HybridRetrieve(ctx context.Context, emb embedding.Embedder, store *InMemory
 	if err != nil || len(vvecs) == 0 {
 		return nil, err
 	}
-	vecResults := store.Search(vvecs[0], k*3)
+	vecResults, err := store.Search(vvecs[0], k*3)
+	if err != nil {
+		return nil, err
+	}
 	bmResults := bm25.Search(query, k*3)
 
 	const rrfK = 60.0

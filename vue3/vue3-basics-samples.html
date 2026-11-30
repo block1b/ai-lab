@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Vue 3 基础知识补充与学习样例</title>
+<script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --text: #1f2328;
+    --muted: #636c76;
+    --border: #d8dee4;
+    --accent: #2563eb;
+    --code: #f0f3f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --text: #e6edf3;
+      --muted: #9da7b3;
+      --border: #30363d;
+      --accent: #58a6ff;
+      --code: #0d1117;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; line-height: 1.6; }
+  h1 { font-size: 22px; font-weight: 500; margin: 0 0 4px; }
+  h2 { font-size: 16px; font-weight: 500; margin: 0 0 12px; color: var(--accent); }
+  .lead { color: var(--muted); font-size: 13px; margin: 0 0 24px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .hint { font-size: 12px; color: var(--muted); margin: 0 0 12px; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
+  input { background: var(--code); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 13px; }
+  code { background: var(--code); padding: 1px 4px; border-radius: 4px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  ul { margin: 8px 0; padding-left: 20px; }
+  .done { text-decoration: line-through; color: var(--muted); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .log { max-height: 110px; overflow: auto; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<h1>Vue 3 基础补充 · 可运行样例</h1>
+<p class="lead">用浏览器直接打开本文件即可（需联网加载 Vue 3 全局构建）。每个卡片对应一个知识点；代码中注释说明了关键边界。</p>
+
+<div class="grid">
+  <section class="card">
+    <h2>1. 响应式：ref / reactive / computed</h2>
+    <p class="hint">ref 适合基本类型，脚本中需 .value；reactive 适合对象，解构会丢失响应性，用 toRefs 保持。</p>
+    <div id="app1"></div>
+  </section>
+
+  <section class="card">
+    <h2>2. 侦听器：watch vs watchEffect</h2>
+    <p class="hint">watch 需明确监听源，能拿到新旧值；watchEffect 立即执行并自动追踪依赖。</p>
+    <div id="app2"></div>
+  </section>
+
+  <section class="card">
+    <h2>3. 生命周期 + 组合函数</h2>
+    <p class="hint">组合函数把状态与副作用封装成 useXxx；onMounted / onUnmounted 成对出现，避免内存泄漏。</p>
+    <div id="app3"></div>
+  </section>
+
+  <section class="card">
+    <h2>4. 组件通信：props / emit / v-model</h2>
+    <p class="hint">子组件不直接改 props，而是 emit 事件；v-model 是 modelValue + update:modelValue 的语法糖。</p>
+    <div id="app4"></div>
+  </section>
+
+  <section class="card">
+    <h2>5. provide / inject</h2>
+    <p class="hint">跨层级通信；提供方传入 ref 可让注入方保持响应性，消费者不要直接修改注入值。</p>
+    <div id="app5"></div>
+  </section>
+
+  <section class="card">
+    <h2>6. 综合样例：Todo</h2>
+    <p class="hint">reactive 列表 + computed 派生状态 + 事件处理。实际项目可将此状态替换为 Pinia store。</p>
+    <div id="app6"></div>
+  </section>
+</div>
+
+<script>
+const { createApp, ref, reactive, computed, watch, watchEffect, onMounted, onUnmounted, provide, inject, toRefs } = Vue;
+
+// 1. 响应式基础
+createApp({
+  setup() {
+    const count = ref(0);
+    const user = reactive({ name: 'Vue 3', age: 3 });
+    const double = computed(() => count.value * 2);
+    // computed 的 setter 让 v-model 可写
+    const nameModel = computed({
+      get: () => user.name,
+      set: (v) => { user.name = v; }
+    });
+    // reactive 解构会丢失响应性：const { age } = user 是普通值
+    const { age } = toRefs(user);
+    return { count, user, double, nameModel, age,
+      inc: () => count.value++,
+      birthday: () => user.age++ };
+  },
+  template: `
+    <div>
+      <p>count = {{ count }}，double = {{ double }}</p>
+      <input v-model="nameModel" />
+      <p>{{ user.name }} / age = {{ age }}</p>
+      <div class="row">
+        <button @click="inc">count + 1</button>
+        <button @click="birthday">age + 1</button>
+      </div>
+    </div>`
+}).mount('#app1');
+
+// 2. 侦听器差异
+createApp({
+  setup() {
+    const q = ref('');
+    const logs = ref([]);
+    watch(q, (next, prev) => logs.value.push('watch: ' + prev + ' → ' + next));
+    watchEffect(() => logs.value.push('watchEffect 立即执行: ' + q.value));
+    return { q, logs };
+  },
+  template: `
+    <div>
+      <input v-model="q" placeholder="输入内容观察日志" />
+      <ul class="log"><li v-for="(line, i) in logs" :key="i">{{ line }}</li></ul>
+    </div>`
+}).mount('#app2');
+
+// 组合函数：封装鼠标监听
+function useMouse() {
+  const x = ref(0), y = ref(0);
+  const update = (e) => { x.value = e.clientX; y.value = e.clientY; };
+  onMounted(() => window.addEventListener('mousemove', update));
+  onUnmounted(() => window.removeEventListener('mousemove', update));
+  return { x, y };
+}
+
+// 3. 生命周期与组合函数
+createApp({
+  setup() {
+    const mouse = useMouse();
+    const ready = ref(false);
+    onMounted(() => { ready.value = true; });
+    return { ...mouse, ready };
+  },
+  template: `
+    <div>
+      <p>mouse = ({{ x }}, {{ y }})</p>
+      <p>onMounted 已执行: {{ ready }}</p>
+    </div>`
+}).mount('#app3');
+
+// 4. 子组件：props / emit / v-model
+const StepButton = {
+  props: {
+    modelValue: { type: Number, required: true },
+    step: { type: Number, default: 1 }
+  },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { emit }) {
+    const add = () => {
+      const next = props.modelValue + props.step;
+      emit('update:modelValue', next);
+      emit('change', next);
+    };
+    return { add };
+  },
+  template: `<button @click="add">+{{ step }} (emit)</button>`
+};
+
+createApp({
+  components: { StepButton },
+  setup() {
+    const n = ref(0);
+    const lastChange = ref(null);
+    return { n, lastChange };
+  },
+  template: `
+    <div>
+      <div class="row">
+        <StepButton v-model="n" :step="2" @change="lastChange = $event" />
+        <span>n = {{ n }}</span>
+      </div>
+      <p class="hint">change 事件携带: {{ lastChange }}</p>
+    </div>`
+}).mount('#app4');
+
+// 5. provide / inject
+const ThemePanel = {
+  setup() {
+    const theme = ref('dark');
+    provide('theme', theme);
+    return { theme };
+  },
+  template: `
+    <div>
+      <button @click="theme = theme === 'dark' ? 'light' : 'dark'">切换主题：{{ theme }}</button>
+      <slot />
+    </div>`
+};
+const ThemeLabel = {
+  setup() {
+    const theme = inject('theme', ref('light'));
+    return { theme };
+  },
+  template: `<p>注入得到的主题: {{ theme }}</p>`
+};
+
+createApp({
+  components: { ThemePanel, ThemeLabel },
+  template: `<ThemePanel><ThemeLabel /></ThemePanel>`
+}).mount('#app5');
+
+// 6. 综合 Todo
+createApp({
+  setup() {
+    const todos = reactive([]);
+    const text = ref('');
+    const filter = ref('all');
+    const visible = computed(() => todos.filter(t =>
+      filter.value === 'all' || (filter.value === 'done' ? t.done : !t.done)
+    ));
+    const remaining = computed(() => todos.filter(t => !t.done).length);
+    const add = () => {
+      const v = text.value.trim();
+      if (!v) return;
+      todos.push({ id: Date.now(), text: v, done: false });
+      text.value = '';
+    };
+    const remove = (id) => {
+      const i = todos.findIndex(t => t.id === id);
+      if (i > -1) todos.splice(i, 1);
+    };
+    return { todos, text, filter, visible, remaining, add, remove };
+  },
+  template: `
+    <div>
+      <div class="row">
+        <input v-model="text" @keyup.enter="add" placeholder="新增任务后回车" />
+        <button @click="add">添加</button>
+      </div>
+      <div class="row" style="margin:8px 0">
+        <button @click="filter = 'all'">全部</button>
+        <button @click="filter = 'active'">未完成</button>
+        <button @click="filter = 'done'">已完成</button>
+        <span>剩余 {{ remaining }}</span>
+      </div>
+      <ul>
+        <li v-for="t in visible" :key="t.id" class="row">
+          <input type="checkbox" v-model="t.done" />
+          <span :class="{ done: t.done }">{{ t.text }}</span>
+          <button @click="remove(t.id)">删除</button>
+        </li>
+      </ul>
+    </div>`
+}).mount('#app6');
+
+/* Pinia 参考写法（需在工程中安装 pinia，本页未加载）：
+import { createPinia, defineStore } from 'pinia'
+export const useTodoStore = defineStore('todo', {
+  state: () => ({ todos: [] }),
+  getters: { remaining: (s) => s.todos.filter(t => !t.done).length },
+  actions: { add(text) { this.todos.push({ id: Date.now(), text, done: false }) } }
+})
+*/
+</script>
+</body>
+</html>
