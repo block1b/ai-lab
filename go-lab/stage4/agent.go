@@ -20,9 +20,11 @@ const systemPrompt = `你是一个财报分析助手。遵循 ReAct 流程：
 3. 信息足够后给出最终答案，不要无意义地反复调用工具。
 4. 最终答案必须含具体数字，并说明数据来源。`
 
-// NewAgent 创建带 4 个工具的 ReAct Agent。
+// NewAgent 创建 ReAct Agent。
+// 可变参数 toolSource：不传则用本地 InferTool 工具（默认）；
+// 传入 MCP bridge 工具则 Agent 全程走 HTTP 调远程工具，两者接口一致。
 // MaxStep 是对标 Python 版"最大步数"的护栏（Eino 内置）。
-func NewAgent(ctx context.Context, maxStep int) (*react.Agent, error) {
+func NewAgent(ctx context.Context, maxStep int, toolSource ...[]tool.InvokableTool) (*react.Agent, error) {
 	temp := float32(0)
 	cm, err := config.NewChatModel(ctx, &temp)
 	if err != nil {
@@ -32,9 +34,14 @@ func NewAgent(ctx context.Context, maxStep int) (*react.Agent, error) {
 	if !ok {
 		return nil, fmt.Errorf("模型不支持 ToolCallingChatModel")
 	}
-	allTools, err := tools.BuildTools()
-	if err != nil {
-		return nil, err
+	var allTools []tool.InvokableTool
+	if len(toolSource) > 0 && len(toolSource[0]) > 0 {
+		allTools = toolSource[0]
+	} else {
+		allTools, err = tools.BuildTools()
+		if err != nil {
+			return nil, err
+		}
 	}
 	toolInfos := make([]*schema.ToolInfo, 0, len(allTools))
 	for _, t := range allTools {

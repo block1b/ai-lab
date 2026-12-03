@@ -15,6 +15,12 @@ bin/
 *.test
 *.out
 
+# Node.js
+node_modules/
+
+# Vue / Nuxt
+dist/
+
 # IDE
 .vscode/
 .idea/

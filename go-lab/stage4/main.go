@@ -2,7 +2,8 @@
 //
 //   go run ./stage4/cmd --tools                    # 工具层自测（零成本）
 //   go run ./stage4/cmd --check "答案文本..."       # 验收判定演示（零成本）
-//   go run ./stage4/cmd "分析2024年营收增长情况"    # 真实 Agent（需 API）
+//   go run ./stage4/cmd "分析2024年营收增长情况"    # 本地工具 Agent（需 API）
+//   go run ./stage4/cmd --mcp "分析2024年营收增长情况"  # 远程 MCP 工具 Agent（需先起 server）
 package stage4
 
 import (
@@ -12,12 +13,16 @@ import (
 	"os"
 	"strings"
 
+	"github.com/cloudwego/eino/components/tool"
+	"golab/stage4/mcpclient"
 	"golab/stage4/tools"
 )
 
 var (
-	flagTools = flag.Bool("tools", false, "工具层自测，零成本")
-	flagCheck = flag.String("check", "", "验收判定演示，传入答案文本")
+	flagTools    = flag.Bool("tools", false, "工具层自测，零成本")
+	flagCheck    = flag.String("check", "", "验收判定演示，传入答案文本")
+	flagMCP      = flag.Bool("mcp", false, "用远程 MCP 工具代替本地工具（需先启动 MCP Server）")
+	flagServerURL = flag.String("server-url", "http://127.0.0.1:18080/mcp", "MCP Server 地址")
 )
 
 // Main 是 stage4 CLI 入口。
@@ -37,6 +42,30 @@ func Main() {
 		os.Exit(1)
 	}
 	ctx := context.Background()
+
+	if *flagMCP {
+		c, bridged, err := mcpclient.Connect(ctx, *flagServerURL)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "连接 MCP Server 失败（先运行 go run ./stage4/mcp/server）:", err)
+			os.Exit(1)
+		}
+		defer c.Close()
+		fmt.Fprintf(os.Stderr, "已接入远程 MCP 工具 %d 个: %v\n", len(bridged), toolNames(ctx, bridged))
+		ag, err := NewAgent(ctx, 8, bridged)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "创建 Agent 失败:", err)
+			os.Exit(1)
+		}
+		ans, err := Run(ctx, ag, strings.Join(args, " "))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Agent 运行失败:", err)
+			os.Exit(1)
+		}
+		fmt.Println("Agent 答案（远程 MCP 工具）:\n" + ans)
+		Check(ans).Print()
+		return
+	}
+
 	ag, err := NewAgent(ctx, 8)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建 Agent 失败:", err)
@@ -49,6 +78,17 @@ func Main() {
 	}
 	fmt.Println("Agent 答案:\n" + ans)
 	Check(ans).Print()
+}
+
+func toolNames(ctx context.Context, ts []tool.InvokableTool) []string {
+	names := make([]string, 0, len(ts))
+	for _, t := range ts {
+		info, err := t.Info(ctx)
+		if err == nil {
+			names = append(names, info.Name)
+		}
+	}
+	return names
 }
 
 func toolsSelfTest() {

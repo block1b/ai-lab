@@ -1,22 +1,49 @@
-// MCP Server：把 stage4 的财报工具暴露成标准 MCP 服务（stdio 传输）。
-// 与 Python 版 mcp/server.py 等价，但用 mark3labs/mcp-go（你 agent-demo 已用的库）。
+// MCP Server：把 stage4 的财报工具暴露成标准 MCP 服务。
+// 传输层用 Streamable HTTP（MCP 2025-03-26 推荐协议），可跨机器访问；
+// stdio 只能本机父子进程通信，教学上补 HTTP 版才看得到"远程工具"的真实形态。
 //
-// 运行：go run ./stage4/mcp/server
-// （stdio 模式下 stdout 是 JSON-RPC 协议流，日志必须走 stderr）
+// 运行：go run ./stage4/mcp --addr 127.0.0.1:18080
+// 客户端：go run ./stage4/mcpcheck --url http://127.0.0.1:18080/mcp
+//
+// 默认只绑 127.0.0.1。要局域网/容器访问，改成 0.0.0.0 并自行加鉴权/防火墙。
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"log"
 	"os"
 
+	"github.com/cloudwego/eino/components/tool"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"golab/stage4/tools"
 )
 
+// toolMap 启动时构建一次、全程复用。老版本在 callTool 里每次 BuildTools()，
+// 每次工具调用都重建 4 个 InferTool 对象，纯浪费。
+var toolMap map[string]tool.InvokableTool
+
 func main() {
+	addr := flag.String("addr", "127.0.0.1:18080", "HTTP 监听地址")
+	path := flag.String("path", "/mcp", "MCP 端点路径")
+	flag.Parse()
+
+	ctx := context.Background()
+	built, err := tools.BuildTools()
+	if err != nil {
+		log.Fatalf("构建工具失败: %v", err)
+	}
+	toolMap = make(map[string]tool.InvokableTool, len(built))
+	for _, t := range built {
+		info, err := t.Info(ctx)
+		if err != nil {
+			log.Fatalf("读取工具信息失败: %v", err)
+		}
+		toolMap[info.Name] = t
+	}
+
 	s := server.NewMCPServer("finance-report-tools", "1.0.0",
 		server.WithToolCapabilities(true))
 
@@ -42,32 +69,31 @@ func main() {
 		mcp.WithString("query", mcp.Description("检索关键词"), mcp.Required()),
 	), searchHandler)
 
+	httpServer := server.NewStreamableHTTPServer(s, server.WithEndpointPath(*path))
 	log.SetOutput(os.Stderr)
-	log.Printf("finance-report-tools MCP 启动，工具数 4，transport=stdio")
-	if err := server.ServeStdio(s); err != nil {
+	log.Printf("finance-report-tools MCP 启动，工具数 %d，transport=streamable-http，端点 http://%s%s",
+		len(toolMap), *addr, *path)
+	if err := httpServer.Start(*addr); err != nil {
 		log.Fatalf("server error: %v", err)
 	}
 }
 
-// 用 Eino 工具实现 handler：把 mcp 参数转成 JSON，调 InvokableRun。
+// callTool 把 MCP 参数转成 JSON，调本地 Eino 工具。
+// 注意方向：这里是"本地工具 → MCP 暴露"，client 那边才是"MCP 工具 → Agent 可用工具"。
 func callTool(ctx context.Context, name string, args map[string]any) (*mcp.CallToolResult, error) {
-	all, err := tools.BuildTools()
+	t, ok := toolMap[name]
+	if !ok {
+		return mcp.NewToolResultError("未知工具: " + name), nil
+	}
+	b, err := json.Marshal(args)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	for _, t := range all {
-		info, _ := t.Info(ctx)
-		if info.Name != name {
-			continue
-		}
-		b, _ := json.Marshal(args)
-		out, err := t.InvokableRun(ctx, string(b))
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		return mcp.NewToolResultText(out), nil
+	out, err := t.InvokableRun(ctx, string(b))
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
-	return mcp.NewToolResultError("未知工具: " + name), nil
+	return mcp.NewToolResultText(out), nil
 }
 
 func calcHandler(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

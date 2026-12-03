@@ -13,26 +13,30 @@ import (
 	"github.com/cloudwego/eino/components/tool/utils"
 )
 
-// CalcInput 计算器参数；tag 约束值域与描述。
+// 参数 struct 的 tag 只生成给模型看的 Schema；真正的校验在 validate.go 的 Validate()。
+// 按 Eino 官方约定：required/enum 写在 jsonschema tag，description 写独立 tag
+// （内嵌 description 的中文逗号会被 tag 解析器按逗号切分而损坏）。
+
+// CalcInput 计算器参数。
 type CalcInput struct {
-	Expression string `json:"expression" jsonschema:"required,description=算术表达式，支持 + - * / %，用于算增长率和利润率"`
+	Expression string `json:"expression" jsonschema:"required" jsonschema_description:"算术表达式，支持 + - * / %，用于算增长率和利润率"`
 }
 
 // GrowthInput 增长率参数。
 type GrowthInput struct {
-	Current  float64 `json:"current" jsonschema:"required,description=本期数值"`
-	Previous float64 `json:"previous" jsonschema:"required,description=上期数值"`
+	Current  float64 `json:"current" jsonschema:"required" jsonschema_description:"本期数值"`
+	Previous float64 `json:"previous" jsonschema:"required" jsonschema_description:"上期数值，不能为 0"`
 }
 
-// MetricInput 财务指标查询参数。
+// MetricInput 财务指标查询参数。metric 用 enum 约束值域，模型看到的就是枚举。
 type MetricInput struct {
-	Year   int    `json:"year" jsonschema:"required,description=年份，如 2024"`
-	Metric string `json:"metric" jsonschema:"required,description=指标名：revenue/net_profit/gross_margin/rd_spend/overseas_ratio"`
+	Year   int    `json:"year" jsonschema:"required,enum=2023,enum=2024" jsonschema_description:"年份，仅 2023 或 2024"`
+	Metric string `json:"metric" jsonschema:"required,enum=revenue,enum=net_profit,enum=gross_margin,enum=rd_spend,enum=overseas_ratio" jsonschema_description:"指标名：revenue/net_profit/gross_margin/rd_spend/overseas_ratio"`
 }
 
 // SearchInput 财报文本检索参数。
 type SearchInput struct {
-	Query string `json:"query" jsonschema:"required,description=检索关键词，如 风险提示 客户集中度"`
+	Query string `json:"query" jsonschema:"required" jsonschema_description:"检索关键词，如 风险提示 客户集中度"`
 }
 
 // 虚构公司财报数据（与 Python 版一致）。
@@ -78,16 +82,10 @@ func BuildTools() ([]tool.InvokableTool, error) {
 // --- 工具函数实现（签名供 InferTool 使用）---
 
 func calc(_ context.Context, in *CalcInput) (string, error) {
+	if err := in.Validate(); err != nil {
+		return "", fmt.Errorf("参数校验失败: %w", err)
+	}
 	expr := strings.ReplaceAll(in.Expression, " ", "")
-	if expr == "" {
-		return "", fmt.Errorf("表达式不能为空")
-	}
-	// 极简安全计算：仅允许数字与 + - * / % ( ) .，拒绝字母（挡住 __import__ 等）
-	for _, r := range expr {
-		if !((r >= '0' && r <= '9') || strings.ContainsRune("+-*/%().", r)) {
-			return "", fmt.Errorf("表达式含非法字符 %q，仅支持算术", r)
-		}
-	}
 	v, err := evalSimple(expr)
 	if err != nil {
 		return "", err
@@ -96,26 +94,25 @@ func calc(_ context.Context, in *CalcInput) (string, error) {
 }
 
 func growth(_ context.Context, in *GrowthInput) (string, error) {
-	if in.Previous == 0 {
-		return "", fmt.Errorf("上期数值不能为 0")
+	if err := in.Validate(); err != nil {
+		return "", fmt.Errorf("参数校验失败: %w", err)
 	}
 	r := (in.Current - in.Previous) / in.Previous * 100
 	return fmt.Sprintf("增长率 = (%g - %g) / %g × 100%% = %.1f%%", in.Current, in.Previous, in.Previous, r), nil
 }
 
 func metric(_ context.Context, in *MetricInput) (string, error) {
-	y, ok := financials[in.Year]
-	if !ok {
-		return fmt.Sprintf("%d 年财务数据未收录", in.Year), nil
+	if err := in.Validate(); err != nil {
+		return "", fmt.Errorf("参数校验失败: %w", err)
 	}
-	v, ok := y[in.Metric]
-	if !ok {
-		return fmt.Sprintf("指标 %s 未收录，可用：revenue/net_profit/gross_margin/rd_spend/overseas_ratio", in.Metric), nil
-	}
+	v := financials[in.Year][in.Metric]
 	return fmt.Sprintf("%d 年 %s = %g", in.Year, in.Metric, v), nil
 }
 
 func search(_ context.Context, in *SearchInput) (string, error) {
+	if err := in.Validate(); err != nil {
+		return "", fmt.Errorf("参数校验失败: %w", err)
+	}
 	// 复用 stage3 的轻量关键词检索思路：2-gram 重叠计数
 	q := bigramSet(in.Query)
 	type hit struct {

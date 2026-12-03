@@ -12,7 +12,7 @@
 | Embedding | `eino-ext/components/embedding/openai` | text-embedding-v3，自动分批 ≤10 条 |
 | 工具 Schema | `utils.InferTool` + struct tag | Go 版的 Pydantic：tag 自动生成 JSON Schema |
 | Agent | `flow/agent/react.NewAgent` | Eino 内置 ReAct，MaxStep 是防死循环护栏 |
-| MCP | `mark3labs/mcp-go` v1.5.0 | 与你 `agent-demo/` 一致；注意它要求 Go ≥1.25.5 |
+| MCP | `mark3labs/mcp-go` v1.5.0 | Streamable HTTP 远程传输；stdio 只能本机，已弃 |
 | 向量库 | 自写内存实现 | Eino 无内置内存库；纯 Go 余弦相似度 40 行，零额外依赖 |
 
 Go 版本：go.mod 声明 1.25.5（mcp-go 要求），本机 go1.23.4 会自动切到已装的 1.26.11 工具链。
@@ -43,8 +43,10 @@ go-lab/
     ├── tools/finance.go  # 4 个工具（计算器/增长率/指标/检索）
     ├── agent.go          # Eino ReAct Agent
     ├── acceptance.go     # 财报验收判定
-    ├── mcp/server.go     # MCP Server（stdio）
-    └── cmd/              # --tools 自测 / 真实 Agent
+    ├── mcp/              # MCP Server（Streamable HTTP，可跨机器）
+    ├── mcpclient/        # 桥接包：远程 MCP 工具 → Eino InvokableTool
+    ├── mcpcheck/         # MCP Client 联调 CLI（零成本）
+    └── cmd/              # --tools 自测 / --mcp 远程 Agent
 ```
 
 ## 三、Go vs Python 概念对照（重点）
@@ -65,6 +67,39 @@ go-lab/
 | `LangGraph StateGraph` | `compose.NewGraph` | 本次未展开，留作进阶 |
 | `with_structured_output` 的重试 | 手写 for 循环 + 错误反馈 | Go 版完全透明 |
 
+### MCP 两种传输：为什么换掉 stdio
+
+- **stdio**：Client 用 `os/exec` 把 Server 拉起当子进程，走 stdin/stdout 管道。只能**同一台机器**，且 Server 必须是 Client 的子进程。Python 版 client.py 用这个，适合教学演示但没法跨机器。
+- **Streamable HTTP**（本项目采用）：Server 是个 HTTP 端点（默认 `/mcp`），Client 用 URL 连接。**可跨机器、跨语言**，任何支持 MCP 的客户端都能接入。代价是要自己管端口、网络可达性和鉴权。
+
+链路对照（Go 版现在是完整闭环）：
+
+```
+本地:  tools.BuildTools() ──────────────────────────► Agent.NewAgent()
+远程:  tools.BuildTools() → MCP Server(HTTP) → mcpclient.Connect() → 桥接工具 → Agent.NewAgent(..., bridged)
+```
+
+两种工具对 Agent 接口完全一致（都是 `tool.InvokableTool`），差异只在 `InvokableRun` 内部走进程内调用还是 HTTP。`NewAgent` 的可变参数 `toolSource` 负责切换。
+
+### jsonschema tag 与 Validate：描述层 + 执行层
+
+`tools/finance.go` 里 struct 字段的 tag：
+
+```go
+type MetricInput struct {
+    Year   int    `json:"year" jsonschema:"required,enum=2023,enum=2024" jsonschema_description:"年份，仅 2023 或 2024"`
+    Metric string `json:"metric" jsonschema:"required,enum=revenue,enum=net_profit,..." jsonschema_description:"指标名"`
+}
+```
+
+- `json` tag：参数在 JSON 里的键名，模型按这个名字生成参数。
+- `jsonschema` tag：`required` / `enum` 生成 JSON Schema 发给模型，让模型知道哪些必填、值域是什么。**注意 `description` 必须写独立的 `jsonschema_description` tag**——内嵌中文逗号会被 tag 解析器按逗号切坏（Eino 官方约定）。
+- **`Validate()`（validate.go）才是真正执行的校验**：tag 只生成描述，不会拦住模型传来的非法值。每个 Input 都有 `Validate()`，工具函数第一行调用它，收集全部违规项一次返回，方便模型一轮改对。
+
+两层缺一不可：tag 让模型**少犯错**（看得懂参数契约），Validate 让错误**跑不掉**（越界值进不了业务逻辑）。这就是 Go 版 Pydantic 的对应物——Pydantic 一个 `BaseModel` 同时干这两件事，Go 要靠 tag + 显式 Validate 两个文件配合。
+
+类型错误（string 传成 int）由 `InferTool` 反序列化时拦截；值域错误（年份 1900、指标 bogus、除数为 0、括号不配对、表达式含字母）全由 `Validate()` 拦截。测试见 `stage4/tools/validate_test.go`。
+
 ## 四、怎么跑
 
 所有命令在 `go-lab/` 目录下执行。**零成本命令不需要 API Key**。
@@ -74,7 +109,8 @@ cd src/ai-lab/go-lab
 
 # 全量编译（逐包，避免 ./... 通配符卡顿）
 for p in ./pkg/config ./stage1 ./stage1/experiments ./stage2 ./stage2/cmd \
-         ./stage3 ./stage3/cmd ./stage4 ./stage4/cmd ./stage4/tools ./stage4/mcp; do
+         ./stage3 ./stage3/cmd ./stage4 ./stage4/cmd ./stage4/tools \
+         ./stage4/mcp ./stage4/mcpclient ./stage4/mcpcheck; do
   go build "$p" || break
 done
 
@@ -83,6 +119,14 @@ go test ./stage3 -v                        # BM25/混合检索 Recall + 分块
 go run ./stage2/cmd --demo                 # Pydantic 式校验演示
 go run ./stage3/cmd --chunk                # 分块对比
 go run ./stage4/cmd --tools                # 工具自测 + 安全拦截
+go test ./stage4/tools -v                 # 参数校验单测（值域/非空/多错误聚合/Schema enum）
+
+# MCP 远程工具联调（零成本，需两个终端）
+# 终端 1：启动 MCP Server（Streamable HTTP，可跨机器）
+go run ./stage4/mcp --addr 127.0.0.1:18080
+# 终端 2：client 发现工具 + 跨进程调用
+go run ./stage4/mcpcheck --url http://127.0.0.1:18080/mcp \
+  --call growth_rate --args '{"current":12.8,"previous":10}'
 
 # 真实调用（需 stage1/.env 的 Key 有效）
 go run ./stage1 "什么是 RAG？"
@@ -91,12 +135,13 @@ go run ./stage1/experiments --exp temperature
 go run ./stage3/cmd --recall               # Recall@5（真实 embedding）
 go run ./stage3/cmd --mode hybrid --rerank "防水等级是多少"
 go run ./stage2/cmd --eval 20              # 格式正确率验收
-go run ./stage4/cmd "分析 2024 年营收增长情况"
+go run ./stage4/cmd "分析 2024 年营收增长情况"           # 本地工具 Agent
+go run ./stage4/cmd --mcp "分析 2024 年营收增长情况"     # 远程 MCP 工具 Agent（需先起 server）
 ```
 
 ## 五、当前环境与已知状态
 
-- **离线验证结果**：BM25 Recall@5 = 41/41（100%）；混合检索（哈希假向量）= 40/41（97.6%）；4 个工具调用与安全拦截全部通过。
+- **离线验证结果**：BM25 Recall@5 = 41/41（100%）；混合检索（哈希假向量）= 40/41（97.6%）；4 个工具调用与安全拦截全部通过；MCP Streamable HTTP 跨进程发现 4 工具 + 3 个工具远程调用实测通过。
 - **API Key**：仓库 `stage1/.env` 的 `sk-ws-` Key 目前返回 401，所以真实模型调用（stage1/2/3/4 的在线功能）尚未实测——换好 Key 即可跑。
 - **Go 工具链**：本机 go1.23.4 因 mcp-go 要求会自动切到 1.26.11（已安装）。若不想升级 mcp-go，可降到 support go1.23 的旧版本。
 - **卡点经验**：`go build ./...` 在本机会偶发 SIGTERM，改用逐包 `go build <具体路径>` 稳定通过；`go run` 首次编译也可能超时，先 build 成 exe 再跑更稳。
