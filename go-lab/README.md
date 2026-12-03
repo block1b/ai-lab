@@ -41,12 +41,16 @@ go-lab/
 │   └── cmd/              # --chunk / --recall / 问答
 └── stage4/               # Agent 核心
     ├── tools/finance.go  # 4 个工具（计算器/增长率/指标/检索）
-    ├── agent.go          # Eino ReAct Agent
+    ├── agent.go          # Eino ReAct Agent（9-10 周）
+    ├── memory.go         # ★ 短期/长期记忆（11-12 周）
+    ├── planning.go       # ★ 规划-执行-汇总图（11-12 周）
+    ├── stateful.go       # ★ 有状态会话 thread_id 隔离（11-12 周）
+    ├── supervisor.go     # ★ Host-Specialist 多 Agent（11-12 周）
     ├── acceptance.go     # 财报验收判定
     ├── mcp/              # MCP Server（Streamable HTTP，可跨机器）
     ├── mcpclient/        # 桥接包：远程 MCP 工具 → Eino InvokableTool
     ├── mcpcheck/         # MCP Client 联调 CLI（零成本）
-    └── cmd/              # --tools 自测 / --mcp 远程 Agent
+    └── cmd/              # --tools / --selftest / --mode / --mcp
 ```
 
 ## 三、Go vs Python 概念对照（重点）
@@ -64,7 +68,12 @@ go-lab/
 | `InMemoryVectorStore` | 自写 `InMemoryStore` | Eino 无内置内存库 |
 | `BM25Retriever` | 自写 `BM25Retriever` | 都按中文单字+2-gram |
 | `create_react_agent` | `react.NewAgent(ctx, cfg)` | MaxStep=护栏 |
-| `LangGraph StateGraph` | `compose.NewGraph` | 本次未展开，留作进阶 |
+| `LangGraph StateGraph` | `compose.NewGraph` | 规划图 plan→execute→summarize |
+| `InMemorySaver` + thread_id | 自写 `SessionStore`（threadID→消息） | 更透明：手动带历史喂 Agent |
+| `create_react_agent(checkpointer=...)` | `StatefulAgent` + `GenerateFunc` | 用闭包适配 *react.Agent |
+| 主管 Agent + 路由工具 | `host.NewMultiAgent`（Host-Specialist） | Eino 官方多 Agent 模式 |
+| 短期记忆窗口 + 摘要 | `ShortTermMemory.Trim/Get` | 按"轮"裁剪，摘要塞回 system |
+| 长期记忆向量库 | `LongTermMemory.Remember/Recall` | 与 stage3 RAG 同机制 |
 | `with_structured_output` 的重试 | 手写 for 循环 + 错误反馈 | Go 版完全透明 |
 
 ### MCP 两种传输：为什么换掉 stdio
@@ -100,6 +109,34 @@ type MetricInput struct {
 
 类型错误（string 传成 int）由 `InferTool` 反序列化时拦截；值域错误（年份 1900、指标 bogus、除数为 0、括号不配对、表达式含字母）全由 `Validate()` 拦截。测试见 `stage4/tools/validate_test.go`。
 
+### 阶段 4 第 11-12 周：记忆 / 规划 / 协作
+
+对应打卡表第 11-12 周的四项任务，Go 版均已实现（对标 Python `memory.py` + `graph.py`）：
+
+| 任务 | 文件 | 核心机制 |
+|---|---|---|
+| 短期 + 长期记忆 | `memory.go` | 短期按"轮"裁剪窗口 + 摘要塞回 system；长期用向量库存对话结论（复用 stage3 余弦） |
+| 任务规划与分解 | `planning.go` | `compose.NewGraph` 三节点 plan→execute→summarize；LLM 输出 JSON 步骤，逐步调工具 |
+| 有状态工作流 | `stateful.go` | `SessionStore` 维护 threadID→消息历史，每次带上历史喂 Agent（= InMemorySaver 的透明版） |
+| 多 Agent 协作 | `supervisor.go` | Eino 官方 `host.NewMultiAgent`：主管用工具调用分派给检索员 / 计算员两个 ReAct 子 Agent |
+
+**两个关键设计取舍**：
+
+1. **有状态为什么不用 Eino checkpoint？** `react.Agent` 暴露了 `ExportGraph()`，但 checkpoint store 必须在 `Compile()` 期注入，而 Agent 内部已编译好。与其强行拆开重编译，不如自己管 `threadID→[]Message`——这正是 `InMemorySaver` 的本质，只是写在明面上，教学时看得见每轮带了哪些历史。生产环境把 `SessionStore` 换成 Redis 即可，接口不变。
+2. **多 Agent 为什么用 host 包而不照抄 Python 的路由工具？** Python 版手写 `ask_researcher`/`ask_calculator` 两个工具做分派；Eino 的 `host` 包把"转交专家"直接建模成工具调用，且单意图直返、多意图自动 Summarizer 汇总，一句话里"既检索又计算"也能处理。两者概念同源，Go 版用了框架更规范的实现。
+
+**离线自测**（零成本，无需 API Key）：
+
+```bash
+go run ./stage4/cmd --selftest memory      # 窗口裁剪 + 摘要 + 向量取回
+go run ./stage4/cmd --selftest plan        # 脚本模型跑通 拆解→执行→汇总
+go run ./stage4/cmd --selftest stateful    # thread 隔离 + 历史累积
+go run ./stage4/cmd --selftest supervisor  # 工具分组 + Host-Specialist 契约
+go run ./stage4/cmd --selftest all         # 全部
+```
+
+真实运行（需有效 Key）：`--mode react|plan|supervisor|stateful`，其中 stateful 用 `--thread` 指定会话。
+
 ## 四、怎么跑
 
 所有命令在 `go-lab/` 目录下执行。**零成本命令不需要 API Key**。
@@ -120,6 +157,7 @@ go run ./stage2/cmd --demo                 # Pydantic 式校验演示
 go run ./stage3/cmd --chunk                # 分块对比
 go run ./stage4/cmd --tools                # 工具自测 + 安全拦截
 go test ./stage4/tools -v                 # 参数校验单测（值域/非空/多错误聚合/Schema enum）
+go run ./stage4/cmd --selftest all         # 11-12 周：记忆/规划/有状态/多Agent 四项自测
 
 # MCP 远程工具联调（零成本，需两个终端）
 # 终端 1：启动 MCP Server（Streamable HTTP，可跨机器）
@@ -137,11 +175,14 @@ go run ./stage3/cmd --mode hybrid --rerank "防水等级是多少"
 go run ./stage2/cmd --eval 20              # 格式正确率验收
 go run ./stage4/cmd "分析 2024 年营收增长情况"           # 本地工具 Agent
 go run ./stage4/cmd --mcp "分析 2024 年营收增长情况"     # 远程 MCP 工具 Agent（需先起 server）
+go run ./stage4/cmd --mode plan "分析 2024 年营收增长情况"      # 规划-执行-汇总图
+go run ./stage4/cmd --mode supervisor "分析营收和风险"          # 多 Agent 协作
+go run ./stage4/cmd --mode stateful --thread u1 "第一问"        # 有状态会话（同 thread 记住上下文）
 ```
 
 ## 五、当前环境与已知状态
 
-- **离线验证结果**：BM25 Recall@5 = 41/41（100%）；混合检索（哈希假向量）= 40/41（97.6%）；4 个工具调用与安全拦截全部通过；MCP Streamable HTTP 跨进程发现 4 工具 + 3 个工具远程调用实测通过。
+- **离线验证结果**：BM25 Recall@5 = 41/41（100%）；混合检索（哈希假向量）= 40/41（97.6%）；4 个工具调用与安全拦截全部通过；MCP Streamable HTTP 跨进程发现 4 工具 + 3 个工具远程调用实测通过；11-12 周四项自测（记忆/规划/有状态/多 Agent）全部通过，规划图用脚本模型跑通完整 拆解→执行→汇总。
 - **API Key**：仓库 `stage1/.env` 的 `sk-ws-` Key 目前返回 401，所以真实模型调用（stage1/2/3/4 的在线功能）尚未实测——换好 Key 即可跑。
 - **Go 工具链**：本机 go1.23.4 因 mcp-go 要求会自动切到 1.26.11（已安装）。若不想升级 mcp-go，可降到 support go1.23 的旧版本。
 - **卡点经验**：`go build ./...` 在本机会偶发 SIGTERM，改用逐包 `go build <具体路径>` 稳定通过；`go run` 首次编译也可能超时，先 build 成 exe 再跑更稳。

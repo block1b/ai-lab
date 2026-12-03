@@ -14,15 +14,19 @@ import (
 	"strings"
 
 	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 	"golab/stage4/mcpclient"
 	"golab/stage4/tools"
 )
 
 var (
-	flagTools    = flag.Bool("tools", false, "工具层自测，零成本")
-	flagCheck    = flag.String("check", "", "验收判定演示，传入答案文本")
-	flagMCP      = flag.Bool("mcp", false, "用远程 MCP 工具代替本地工具（需先启动 MCP Server）")
-	flagServerURL = flag.String("server-url", "http://127.0.0.1:18080/mcp", "MCP Server 地址")
+	flagTools      = flag.Bool("tools", false, "工具层自测，零成本")
+	flagCheck      = flag.String("check", "", "验收判定演示，传入答案文本")
+	flagMCP        = flag.Bool("mcp", false, "用远程 MCP 工具代替本地工具（需先启动 MCP Server）")
+	flagServerURL  = flag.String("server-url", "http://127.0.0.1:18080/mcp", "MCP Server 地址")
+	flagSelftest   = flag.String("selftest", "", "离线自测：memory|plan|stateful|supervisor|all（零成本）")
+	flagMode       = flag.String("mode", "react", "运行模式：react|plan|supervisor|stateful（需 API）")
+	flagThread     = flag.String("thread", "default", "会话 thread_id（--mode stateful 用）")
 )
 
 // Main 是 stage4 CLI 入口。
@@ -36,9 +40,33 @@ func Main() {
 		Check(*flagCheck).Print()
 		return
 	}
+	if *flagSelftest != "" {
+		switch *flagSelftest {
+		case "memory":
+			MemorySelfTest()
+		case "plan":
+			PlanningSelfTest()
+		case "stateful":
+			StatefulSelfTest()
+		case "supervisor":
+			SupervisorSelfTest()
+		case "all":
+			MemorySelfTest()
+			fmt.Println()
+			PlanningSelfTest()
+			fmt.Println()
+			StatefulSelfTest()
+			fmt.Println()
+			SupervisorSelfTest()
+		default:
+			fmt.Fprintln(os.Stderr, "未知自测项:", *flagSelftest, "（可选 memory|plan|stateful|supervisor|all）")
+			os.Exit(1)
+		}
+		return
+	}
 	args := flag.Args()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: go run ./stage4/cmd \"问题\" | --tools | --check \"答案\"")
+		fmt.Fprintln(os.Stderr, "用法: go run ./stage4/cmd \"问题\" | --tools | --check \"答案\" | --selftest all | --mode plan|supervisor|stateful \"问题\"")
 		os.Exit(1)
 	}
 	ctx := context.Background()
@@ -66,18 +94,68 @@ func Main() {
 		return
 	}
 
-	ag, err := NewAgent(ctx, 8)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "创建 Agent 失败:", err)
-		os.Exit(1)
+	question := strings.Join(args, " ")
+
+	switch *flagMode {
+	case "plan":
+		pg, err := BuildPlanGraph(nil, nil)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "创建规划图失败:", err)
+			os.Exit(1)
+		}
+		ans, err := pg.Run(ctx, question)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "规划图运行失败:", err)
+			os.Exit(1)
+		}
+		fmt.Println("规划图答案:\n" + ans)
+
+	case "supervisor":
+		ma, err := BuildSupervisor(ctx)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "创建多 Agent 失败:", err)
+			os.Exit(1)
+		}
+		resp, err := ma.Generate(ctx, []*schema.Message{schema.UserMessage(question)})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "多 Agent 运行失败:", err)
+			os.Exit(1)
+		}
+		fmt.Println("多 Agent 答案:\n" + resp.Content)
+
+	case "stateful":
+		ag, err := NewAgent(ctx, 8)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "创建 Agent 失败:", err)
+			os.Exit(1)
+		}
+		sa := NewStatefulAgent(
+			func(c context.Context, msgs []*schema.Message) (*schema.Message, error) {
+				return ag.Generate(c, msgs)
+			},
+			NewSessionStore(6),
+		)
+		ans, err := sa.RunWithThread(ctx, *flagThread, question)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "有状态会话运行失败:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("[会话 %s] 答案:\n%s\n", *flagThread, ans)
+
+	default: // react
+		ag, err := NewAgent(ctx, 8)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "创建 Agent 失败:", err)
+			os.Exit(1)
+		}
+		ans, err := Run(ctx, ag, question)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Agent 运行失败:", err)
+			os.Exit(1)
+		}
+		fmt.Println("Agent 答案:\n" + ans)
+		Check(ans).Print()
 	}
-	ans, err := Run(ctx, ag, strings.Join(args, " "))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Agent 运行失败:", err)
-		os.Exit(1)
-	}
-	fmt.Println("Agent 答案:\n" + ans)
-	Check(ans).Print()
 }
 
 func toolNames(ctx context.Context, ts []tool.InvokableTool) []string {
