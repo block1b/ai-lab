@@ -1,0 +1,32 @@
+# 在 Mac mini 上执行：docker compose up -d
+# 两个服务都监听 0.0.0.0，Windows 侧可直连 192.168.1.4
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: lab-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    # AOF 持久化：场景2 的 Write-Behind 依赖它防止宕机丢积压数据
+    command: redis-server --appendonly yes --appendfsync everysec
+    volumes:
+      - redis_data:/data
+
+  mysql:
+    image: mysql:8.0
+    container_name: lab-mysql
+    restart: unless-stopped
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: lab123456
+      MYSQL_DATABASE: devicelab
+      MYSQL_USER: lab
+      MYSQL_PASSWORD: lab123456
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - mysql_data:/var/lib/mysql
+
+volumes:
+  redis_data:
+  mysql_data:
