@@ -117,20 +117,26 @@ type MetricInput struct {
 |---|---|---|
 | 短期 + 长期记忆 | `memory.go` | 短期按"轮"裁剪窗口 + 摘要塞回 system；长期用向量库存对话结论（复用 stage3 余弦） |
 | 任务规划与分解 | `planning.go` | `compose.NewGraph` 三节点 plan→execute→summarize；LLM 输出 JSON 步骤，逐步调工具 |
-| 有状态工作流 | `stateful.go` | `SessionStore` 维护 threadID→消息历史，每次带上历史喂 Agent（= InMemorySaver 的透明版） |
+| 有状态工作流 | `stateful.go` | `SessionStore` 忠实存原文；读路径用 `ShortTermMemory` 窗口+摘要组装 prompt（= InMemorySaver 的透明版） |
 | 多 Agent 协作 | `supervisor.go` | Eino 官方 `host.NewMultiAgent`：主管用工具调用分派给检索员 / 计算员两个 ReAct 子 Agent |
 
-**两个关键设计取舍**：
+**三个关键设计取舍**：
 
 1. **有状态为什么不用 Eino checkpoint？** `react.Agent` 暴露了 `ExportGraph()`，但 checkpoint store 必须在 `Compile()` 期注入，而 Agent 内部已编译好。与其强行拆开重编译，不如自己管 `threadID→[]Message`——这正是 `InMemorySaver` 的本质，只是写在明面上，教学时看得见每轮带了哪些历史。生产环境把 `SessionStore` 换成 Redis 即可，接口不变。
 2. **多 Agent 为什么用 host 包而不照抄 Python 的路由工具？** Python 版手写 `ask_researcher`/`ask_calculator` 两个工具做分派；Eino 的 `host` 包把"转交专家"直接建模成工具调用，且单意图直返、多意图自动 Summarizer 汇总，一句话里"既检索又计算"也能处理。两者概念同源，Go 版用了框架更规范的实现。
+3. **会话历史为什么不在 `Append` 里做摘要？** 早期版本在写路径按 `maxTurns` 硬裁剪，超窗口的历史永久丢失。现在分两层：`SessionStore` 是 source of truth，只忠实追加原文，保证可恢复/回放/换摘要策略；`StatefulAgent.RunWithThread` 在读路径复用 `ShortTermMemory.Trim/Get` 做窗口裁剪，摘要前置为 SystemMessage，摘要器（可注入 LLM）失败时降级为原文拼接兜底——对话不中断、原文不丢。摘要是"渲染视图"，不是"改写数据库"。另外写锁内调 LLM 是反模式：`Append` 持有 `s.mu.Lock()`，把几百毫秒的 LLM 调用塞进去会阻塞整个 store 的读写。
+
+**面试回答示范**（被问"超过窗口的历史怎么处理"）：
+
+> 我把会话状态分两层：checkpointer 层忠实存原文，保证可恢复和回放；上下文层在读路径做窗口裁剪和摘要，把归档摘要作为 system message 前置。摘要不在写路径做，一是保持存储可逆，二是避免把 LLM 调用塞进写锁。摘要失败就降级成原文拼接，宁可多占 token 也不丢信息。按"轮"裁剪是简化版，真实系统应按 token 预算裁剪。
 
 **离线自测**（零成本，无需 API Key）：
 
 ```bash
 go run ./stage4/cmd --selftest memory      # 窗口裁剪 + 摘要 + 向量取回
 go run ./stage4/cmd --selftest plan        # 脚本模型跑通 拆解→执行→汇总
-go run ./stage4/cmd --selftest stateful    # thread 隔离 + 历史累积
+go run ./stage4/cmd --selftest stateful    # thread 隔离 + Store 全文 + 读路径窗口/摘要
+go test ./stage4 -v                        # 6 个单测：含"摘要失败不丢原文"回归
 go run ./stage4/cmd --selftest supervisor  # 工具分组 + Host-Specialist 契约
 go run ./stage4/cmd --selftest all         # 全部
 ```
@@ -182,7 +188,7 @@ go run ./stage4/cmd --mode stateful --thread u1 "第一问"        # 有状态�
 
 ## 五、当前环境与已知状态
 
-- **离线验证结果**：BM25 Recall@5 = 41/41（100%）；混合检索（哈希假向量）= 40/41（97.6%）；4 个工具调用与安全拦截全部通过；MCP Streamable HTTP 跨进程发现 4 工具 + 3 个工具远程调用实测通过；11-12 周四项自测（记忆/规划/有状态/多 Agent）全部通过，规划图用脚本模型跑通完整 拆解→执行→汇总。
+- **离线验证结果**：BM25 Recall@5 = 41/41（100%）；混合检索（哈希假向量）= 40/41（97.6%）；4 个工具调用与安全拦截全部通过；MCP Streamable HTTP 跨进程发现 4 工具 + 3 个工具远程调用实测通过；11-12 周四项自测（记忆/规划/有状态/多 Agent）全部通过，规划图用脚本模型跑通完整 拆解→执行→汇总；`stage4` 6 个单测覆盖"Store 不裁剪原文 / 摘要前置 system / 摘要失败降级不丢原文 / thread 隔离"。
 - **API Key**：仓库 `stage1/.env` 的 `sk-ws-` Key 目前返回 401，所以真实模型调用（stage1/2/3/4 的在线功能）尚未实测——换好 Key 即可跑。
 - **Go 工具链**：本机 go1.23.4 因 mcp-go 要求会自动切到 1.26.11（已安装）。若不想升级 mcp-go，可降到 support go1.23 的旧版本。
 - **卡点经验**：`go build ./...` 在本机会偶发 SIGTERM，改用逐包 `go build <具体路径>` 稳定通过；`go run` 首次编译也可能超时，先 build 成 exe 再跑更稳。
