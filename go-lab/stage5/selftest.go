@@ -59,13 +59,16 @@ func selfTest() bool {
 		classify(fmt.Errorf("参数校验失败: year 越界")) == classBusiness &&
 		classify(fmt.Errorf("boom")) == classFatal, "429→transient / 校验→business / 其他→fatal")
 
-	// 4) 结构化校验。
-	good := `{"conclusion":"营收12.8亿","evidence":"12.8/10-1=28%","source":"get_metric","confidence":"high"}`
+	// 4) 结构化校验 + 拒答出口。
+	good := `{"status":"ok","conclusion":"营收12.8亿","evidence":"12.8/10-1=28%","source":"get_metric","confidence":"high"}`
 	_, err := parseAnswer(good)
 	check("结构化校验", err == nil, fmt.Sprintf("合法提交: %v", err))
-	bad := `{"conclusion":"增长","evidence":"无数字","source":"","confidence":"LOW"}`
+	bad := `{"status":"ok","conclusion":"增长","evidence":"无数字","source":"","confidence":"LOW"}`
 	_, err2 := parseAnswer(bad)
 	check("结构化拒收", err2 != nil, fmt.Sprintf("非法提交被拒: %v", err2))
+	refusal := `{"status":"insufficient_evidence","conclusion":"工具无相关数据","evidence":"无可用数据","source":"get_metric","confidence":"low"}`
+	ansRefuse, err3 := parseAnswer(refusal)
+	check("拒答出口", err3 == nil && ansRefuse.isRefusal(), fmt.Sprintf("拒答通过: %v", err3))
 
 	// 5) 收口重试 + thread 隔离 + 原文落库。
 	rc := runConfig{
@@ -78,7 +81,7 @@ func selfTest() bool {
 	rc.Gen = func(_ context.Context, _ []*schema.Message) (*schema.Message, error) {
 		attempts++
 		if attempts == 1 {
-			return schema.AssistantMessage(`{"conclusion":"增长","evidence":"无数字"}`, nil), nil
+			return schema.AssistantMessage(`{"status":"ok","conclusion":"增长","evidence":"无数字"}`, nil), nil
 		}
 		return schema.AssistantMessage(good, nil), nil
 	}

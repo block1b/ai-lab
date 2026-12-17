@@ -1,0 +1,259 @@
+diff --git a/stage5/answer.go b/stage5/answer.go
+--- a/stage5/answer.go
++++ b/stage5/answer.go
+@@ -8,27 +8,44 @@
+ 	"strings"
+ )
+ 
++// 答案状态：ok = 有数据支撑；insufficient_evidence = 工具无相关数据，合法拒答。
++const (
++	statusOK     = "ok"
++	statusRefuse = "insufficient_evidence"
++)
++
+ // submitInput 是 submit_answer 的参数 Schema，即最终答案的 Structured Output。
+ //
+-// 严格 schema（模型层约束）：InferTool 会把这些 tag 反射成 JSON Schema 交给模型。
+-// Reflector 默认 AllowAdditionalProperties=false，故额外字段在 schema 层被禁止；
+-// 每个字段 required，Confidence 限定 enum，Evidence 用 pattern 要求至少含一个数字。
+-// 注意：schema 只是"模型应遵守的契约"，是否强制取决于模型服务端是否做约束解码；
+-// 因此 validate() 的应用层校验仍是最后防线，两者规则保持一致。
++// 严格 schema（模型层约束）：InferTool 把 tag 反射成 JSON Schema 交给模型，
++// 所有字段 required，status / confidence 限定 enum，Reflector 默认禁止额外字段。
++//
++// 注意 evidence 上不再放静态 pattern=[0-9]：pattern 是无条件约束，会挡住
++// insufficient_evidence 这条合法拒答路径。"仅 status=ok 才需要数字"属于跨字段
++// 条件约束，InferTool 的字段级 tag 表达不了，故下沉到 validate() 做应用层校验。
++// schema 层只是模型可见契约，真正的最后防线一直是 validate()。
+ type submitInput struct {
+-	Conclusion string `json:"conclusion" jsonschema:"required,minLength=1" jsonschema_description:"一句话结论，必须包含具体数字"`
+-	Evidence   string `json:"evidence" jsonschema:"required,minLength=1,pattern=[0-9]" jsonschema_description:"支撑结论的数字与计算过程，必须含至少一个数字"`
+-	Source     string `json:"source" jsonschema:"required,minLength=1" jsonschema_description:"数据来源：工具名或财报原文"`
+-	Confidence string `json:"confidence" jsonschema:"required,enum=high,enum=medium,enum=low" jsonschema_description:"置信度 high/medium/low"`
++	Status     string `json:"status" jsonschema:"required,enum=ok,enum=insufficient_evidence" jsonschema_description:"结论状态：ok=有数据支撑；insufficient_evidence=工具无相关数据，无法得出结论时拒答"`
++	Conclusion string `json:"conclusion" jsonschema:"required,minLength=1" jsonschema_description:"一句话结论；拒答时说明缺少什么数据"`
++	Evidence   string `json:"evidence" jsonschema:"required,minLength=1" jsonschema_description:"支撑结论的数字与计算过程；status=ok 时必须含数字，拒答时填无可用数据"`
++	Source     string `json:"source" jsonschema:"required,minLength=1" jsonschema_description:"数据来源：工具名或财报原文；拒答时填已尝试的工具名"`
++	Confidence string `json:"confidence" jsonschema:"required,enum=high,enum=medium,enum=low" jsonschema_description:"置信度 high/medium/low；拒答时应为 low"`
+ }
+ 
+ func (s *submitInput) validate() error {
+ 	var missing []string
++	switch s.Status {
++	case statusOK, statusRefuse:
++	default:
++		missing = append(missing, "status(需 ok/insufficient_evidence)")
++	}
+ 	if strings.TrimSpace(s.Conclusion) == "" {
+ 		missing = append(missing, "conclusion")
+ 	}
+-	if !strings.ContainsAny(s.Evidence, "0123456789") {
+-		missing = append(missing, "evidence(需含数字)")
++	if strings.TrimSpace(s.Evidence) == "" {
++		missing = append(missing, "evidence")
++	} else if s.Status == statusOK && !strings.ContainsAny(s.Evidence, "0123456789") {
++		// 条件约束：只有声称有数据支撑时才强制数字，拒答路径不逼模型编数。
++		missing = append(missing, "evidence(ok 时需含数字)")
+ 	}
+ 	if strings.TrimSpace(s.Source) == "" {
+ 		missing = append(missing, "source")
+@@ -46,6 +63,7 @@
+ 
+ // finalAnswer 对外交付的结构化答案。
+ type finalAnswer struct {
++	Status     string `json:"status"`
+ 	Conclusion string `json:"conclusion"`
+ 	Evidence   string `json:"evidence"`
+ 	Source     string `json:"source"`
+@@ -53,6 +71,9 @@
+ 	Attempts   int    `json:"attempts"`
+ }
+ 
++// isRefusal 供调用方区分正常答案与拒答，避免把拒答当成成功答案消费。
++func (a finalAnswer) isRefusal() bool { return a.Status == statusRefuse }
++
+ // submitFn 由 utils.InferTool 转成 Eino 工具；只序列化，校验放在外层以形成反馈重试。
+ func submitFn(_ context.Context, in *submitInput) (string, error) {
+ 	b, err := json.Marshal(in)
+@@ -72,7 +93,7 @@
+ 		return finalAnswer{}, err
+ 	}
+ 	return finalAnswer{
+-		Conclusion: in.Conclusion, Evidence: in.Evidence,
++		Status: in.Status, Conclusion: in.Conclusion, Evidence: in.Evidence,
+ 		Source: in.Source, Confidence: in.Confidence,
+ 	}, nil
+ }
+diff --git a/stage5/answer_test.go b/stage5/answer_test.go
+--- a/stage5/answer_test.go
++++ b/stage5/answer_test.go
+@@ -9,27 +9,51 @@
+ 	"github.com/cloudwego/eino/components/tool/utils"
+ )
+ 
+-func TestParseAnswerRejectsMissingEvidence(t *testing.T) {
+-	bad := `{"conclusion":"增长","evidence":"无数字","source":"get_metric","confidence":"high"}`
++func TestParseAnswerRejectsMissingEvidenceOnOK(t *testing.T) {
++	bad := `{"status":"ok","conclusion":"增长","evidence":"无数字","source":"get_metric","confidence":"high"}`
+ 	if _, err := parseAnswer(bad); err == nil {
+-		t.Fatal("evidence 无数字应被拒收")
++		t.Fatal("status=ok 但 evidence 无数字应被拒收")
+ 	}
+-	good := `{"conclusion":"营收12.8亿","evidence":"12.8/10-1=28%","source":"get_metric","confidence":"high"}`
++	good := `{"status":"ok","conclusion":"营收12.8亿","evidence":"12.8/10-1=28%","source":"get_metric","confidence":"high"}`
+ 	ans, err := parseAnswer(good)
+-	if err != nil || ans.Conclusion != "营收12.8亿" {
++	if err != nil || ans.Conclusion != "营收12.8亿" || ans.isRefusal() {
+ 		t.Fatalf("合法提交应通过: %+v err=%v", ans, err)
+ 	}
+ }
+ 
++func TestParseAnswerAllowsRefusal(t *testing.T) {
++	// 工具无相关数据时的合法拒答：evidence 不含数字也应通过。
++	refusal := `{"status":"insufficient_evidence","conclusion":"现有工具无法回答该问题","evidence":"无可用数据","source":"get_metric","confidence":"low"}`
++	ans, err := parseAnswer(refusal)
++	if err != nil {
++		t.Fatalf("拒答应通过: %v", err)
++	}
++	if !ans.isRefusal() || ans.Status != statusRefuse {
++		t.Fatalf("应标记为拒答: %+v", ans)
++	}
++}
++
++func TestParseAnswerRejectsUnknownStatus(t *testing.T) {
++	bad := `{"status":"unknown","conclusion":"增长","evidence":"12.8亿","source":"get_metric","confidence":"high"}`
++	if _, err := parseAnswer(bad); err == nil {
++		t.Fatal("未知 status 应被拒收")
++	}
++	// status 缺失同样不合法（required 的应用层兜底）。
++	missing := `{"conclusion":"增长","evidence":"12.8亿","source":"get_metric","confidence":"high"}`
++	if _, err := parseAnswer(missing); err == nil {
++		t.Fatal("status 缺失应被拒收")
++	}
++}
++
+ func TestParseAnswerRejectsInvalidJSON(t *testing.T) {
+ 	if _, err := parseAnswer("不是 JSON"); err == nil {
+ 		t.Fatal("非 JSON 输出应被拒收")
+ 	}
+ }
+ 
+-// TestSubmitSchemaIsStrict 验证 InferTool 从 submitInput 反射出的 JSON Schema
+-// 在模型可见层带上了严格约束：四个字段 required、confidence enum、
+-// evidence pattern 含数字、additionalProperties=false。
++// TestSubmitSchemaIsStrict 验证 InferTool 从 submitInput 反射出的 JSON Schema：
++// 五个字段 required、status / confidence enum、additionalProperties=false。
++// evidence 不再带静态 pattern——"status=ok 才需数字"是跨字段条件，由 validate() 承担。
+ func TestSubmitSchemaIsStrict(t *testing.T) {
+ 	ctx := context.Background()
+ 	tl, err := utils.InferTool("submit_answer", "提交最终答案", submitFn)
+@@ -48,11 +72,11 @@
+ 	raw := string(b)
+ 	t.Logf("submit_answer schema: %s", raw)
+ 
+-	// 四个字段全部 required
+-	if len(sc.Required) != 4 {
+-		t.Fatalf("应有 4 个 required 字段，实际 %v", sc.Required)
++	// 五个字段全部 required
++	if len(sc.Required) != 5 {
++		t.Fatalf("应有 5 个 required 字段，实际 %v", sc.Required)
+ 	}
+-	for _, k := range []string{"conclusion", "evidence", "source", "confidence"} {
++	for _, k := range []string{"status", "conclusion", "evidence", "source", "confidence"} {
+ 		found := false
+ 		for _, r := range sc.Required {
+ 			if r == k {
+@@ -63,18 +87,17 @@
+ 			t.Fatalf("%q 未在 required 中: %v", k, sc.Required)
+ 		}
+ 	}
+-	// additionalProperties=false（模型不应塞入额外字段）；FalseSchema 的布尔值字段是私有的，
+-	// 故直接断言序列化结果里出现 "additionalProperties":false。
++	// additionalProperties=false：FalseSchema 布尔字段私有，直接断言序列化结果。
+ 	if !strings.Contains(raw, `"additionalProperties":false`) {
+ 		t.Fatalf("additionalProperties 应为 false，实际 raw=%s", raw)
+ 	}
+-	// evidence 带数字 pattern
+-	ev, ok := sc.Properties.Get("evidence")
++	// status enum 含 ok / insufficient_evidence
++	st, ok := sc.Properties.Get("status")
+ 	if !ok {
+-		t.Fatal("schema 缺 evidence 字段")
++		t.Fatal("schema 缺 status 字段")
+ 	}
+-	if ev.Pattern == "" {
+-		t.Fatalf("evidence 应带 pattern 约束，实际 raw=%s", raw)
++	if len(st.Enum) != 2 || !strings.Contains(raw, "insufficient_evidence") {
++		t.Fatalf("status 应有 ok/insufficient_evidence 两个枚举，实际 %v", st.Enum)
+ 	}
+ 	// confidence enum
+ 	cf, ok := sc.Properties.Get("confidence")
+@@ -84,4 +107,12 @@
+ 	if len(cf.Enum) != 3 || !strings.Contains(raw, "medium") {
+ 		t.Fatalf("confidence 应有 high/medium/low 三个枚举，实际 %v", cf.Enum)
+ 	}
++	// evidence 不再有静态 pattern（否则拒答路径被挡）
++	ev, ok := sc.Properties.Get("evidence")
++	if !ok {
++		t.Fatal("schema 缺 evidence 字段")
++	}
++	if ev.Pattern != "" {
++		t.Fatalf("evidence 不应带无条件 pattern，实际 %q", ev.Pattern)
++	}
+ }
+diff --git a/stage5/runtime.go b/stage5/runtime.go
+--- a/stage5/runtime.go
++++ b/stage5/runtime.go
+@@ -27,7 +27,10 @@
+ const systemPrompt = `你是财报分析助手。规则：
+ 1. 数值事实必须调用工具获取，禁止凭记忆编造。
+ 2. 完成分析后必须调用 submit_answer 提交最终结果，不要在正文里直接写答案。
+-3. submit_answer 的 evidence 必须包含具体数字与计算过程，source 写明使用的工具名。`
++3. status=ok 时，evidence 必须包含具体数字与计算过程，source 写明使用的工具名。
++4. 若工具结果与问题无关、或不足以得出结论，必须拒绝回答：status 设为 insufficient_evidence，
++   conclusion 说明缺少什么数据，evidence 填"无可用数据"，source 填已尝试的工具名，confidence 填 low。
++   严禁为了让 evidence 有数字而编造数值。`
+ 
+ // generateFunc 是 Agent 调用的最小适配签名；单测可注入假 Gen。
+ type generateFunc func(ctx context.Context, msgs []*schema.Message) (*schema.Message, error)
+@@ -167,7 +170,7 @@
+ 			// 校验失败开放式回灌：不指定"重填 submit_answer"，让模型自行判断
+ 			// 是补调工具取数还是修正格式，避免为过校验而编数字。
+ 			// 外层拿不到 submit_answer 的 toolCallID（ToolReturnDirectly 只回传结果），
+-			// 故不能伪造 ToolMessage，用带标注的 UserMessage 表达"这是你上次提交的内容"。 ？那toolmsg 什么时候才会有
++			// 故不能伪造 ToolMessage，用带标注的 UserMessage 表达"这是你上次提交的内容"。
+ 			msgs = append(msgs,
+ 				schema.UserMessage("这是你上次 submit_answer 提交的内容："+truncate(last, 400)),
+ 				schema.UserMessage("上次提交未通过校验："+perr.Error()+
+diff --git a/stage5/selftest.go b/stage5/selftest.go
+--- a/stage5/selftest.go
++++ b/stage5/selftest.go
+@@ -59,13 +59,16 @@
+ 		classify(fmt.Errorf("参数校验失败: year 越界")) == classBusiness &&
+ 		classify(fmt.Errorf("boom")) == classFatal, "429→transient / 校验→business / 其他→fatal")
+ 
+-	// 4) 结构化校验。
+-	good := `{"conclusion":"营收12.8亿","evidence":"12.8/10-1=28%","source":"get_metric","confidence":"high"}`
++	// 4) 结构化校验 + 拒答出口。
++	good := `{"status":"ok","conclusion":"营收12.8亿","evidence":"12.8/10-1=28%","source":"get_metric","confidence":"high"}`
+ 	_, err := parseAnswer(good)
+ 	check("结构化校验", err == nil, fmt.Sprintf("合法提交: %v", err))
+-	bad := `{"conclusion":"增长","evidence":"无数字","source":"","confidence":"LOW"}`
++	bad := `{"status":"ok","conclusion":"增长","evidence":"无数字","source":"","confidence":"LOW"}`
+ 	_, err2 := parseAnswer(bad)
+ 	check("结构化拒收", err2 != nil, fmt.Sprintf("非法提交被拒: %v", err2))
++	refusal := `{"status":"insufficient_evidence","conclusion":"工具无相关数据","evidence":"无可用数据","source":"get_metric","confidence":"low"}`
++	ansRefuse, err3 := parseAnswer(refusal)
++	check("拒答出口", err3 == nil && ansRefuse.isRefusal(), fmt.Sprintf("拒答通过: %v", err3))
+ 
+ 	// 5) 收口重试 + thread 隔离 + 原文落库。
+ 	rc := runConfig{
+@@ -78,7 +81,7 @@
+ 	rc.Gen = func(_ context.Context, _ []*schema.Message) (*schema.Message, error) {
+ 		attempts++
+ 		if attempts == 1 {
+-			return schema.AssistantMessage(`{"conclusion":"增长","evidence":"无数字"}`, nil), nil
++			return schema.AssistantMessage(`{"status":"ok","conclusion":"增长","evidence":"无数字"}`, nil), nil
+ 		}
+ 		return schema.AssistantMessage(good, nil), nil
+ 	}

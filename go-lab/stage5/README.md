@@ -55,16 +55,16 @@
 > | `budget.go` | 最后防线裁剪（跳过超长条）+ 真实 token 记账 |
 > | `middleware.go` | 工具治理：调用去重缓存、错误分级、超时、trace |
 > | `trace.go` | 每次 Run 独立的可观测记录 |
-> | `answer.go` | `submit_answer` 结构化收口与校验 |
+> | `answer.go` | `submit_answer` 结构化收口、严格 JSON Schema（required/enum/minLength/additionalProperties=false）与校验；`status` 双状态含合法拒答出口 |
 > | `selector.go` | 工具白名单：`bm25Selector`（主）/ `bigramSelector`（对照）/ `hybridSelector`（RRF 融合） |
 > | `bm25.go` | BM25 打分核心，算法对齐 stage3（k1=1.5, b=0.75，中文单字+相邻两字） |
 > | `rrf.go` | RRF 倒数排序融合示例：标准等权 + 加权两种写法（K=60，对齐 stage3） |
 > | `tools.go` / `validate.go` | 财报工具集（内联，不引用 stage4/tools）与入参校验 |
 > | `config.go` | 模型配置（内联，不引用 pkg/config） |
-> | `*_test.go` | 按模块拆分的单元测试，共 22 项 |
+> | `*_test.go` | 按模块拆分的单元测试，共 25 项 |
 >
-> 验证：`go build ./stage5`、`go test ./stage5 -v`（22 项 PASS）、`go run ./stage5 --selftest`（12 项 PASS）。
-> 历次改动 diff：`CHANGES.diff`（三处 review 修正）、`CHANGES_BC.diff`（预算裁剪 B+C 重构）。
+> 验证：`go build ./stage5`、`go test ./stage5 -v`（25 项 PASS）、`go run ./stage5 --selftest`（13 项 PASS）。
+> 历次改动 diff：`CHANGES.diff`（三处 review 修正）、`CHANGES_BC.diff`（预算裁剪 B+C 重构）、`CHANGES_SCHEMA.diff`（严格 schema）、`CHANGES_REFUSAL.diff`（拒答出口）。
 
 **样例现状**：`NewAgent` 用 `react.NewAgent` + `react.AgentConfig{ToolCallingModel, ToolsConfig, MessageModifier, MaxStep}`；`Run` 每次只传当前 question，不带历史。
 

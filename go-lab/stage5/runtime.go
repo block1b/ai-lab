@@ -27,7 +27,10 @@ import (
 const systemPrompt = `你是财报分析助手。规则：
 1. 数值事实必须调用工具获取，禁止凭记忆编造。
 2. 完成分析后必须调用 submit_answer 提交最终结果，不要在正文里直接写答案。
-3. submit_answer 的 evidence 必须包含具体数字与计算过程，source 写明使用的工具名。`
+3. status=ok 时，evidence 必须包含具体数字与计算过程，source 写明使用的工具名。
+4. 若工具结果与问题无关、或不足以得出结论，必须拒绝回答：status 设为 insufficient_evidence，
+   conclusion 说明缺少什么数据，evidence 填"无可用数据"，source 填已尝试的工具名，confidence 填 low。
+   严禁为了让 evidence 有数字而编造数值。`
 
 // generateFunc 是 Agent 调用的最小适配签名；单测可注入假 Gen。
 type generateFunc func(ctx context.Context, msgs []*schema.Message) (*schema.Message, error)
@@ -167,7 +170,7 @@ func run(ctx context.Context, rc runConfig, threadID, question string, maxRetry 
 			// 校验失败开放式回灌：不指定"重填 submit_answer"，让模型自行判断
 			// 是补调工具取数还是修正格式，避免为过校验而编数字。
 			// 外层拿不到 submit_answer 的 toolCallID（ToolReturnDirectly 只回传结果），
-			// 故不能伪造 ToolMessage，用带标注的 UserMessage 表达"这是你上次提交的内容"。 ？那toolmsg 什么时候才会有
+			// 故不能伪造 ToolMessage，用带标注的 UserMessage 表达"这是你上次提交的内容"。
 			msgs = append(msgs,
 				schema.UserMessage("这是你上次 submit_answer 提交的内容："+truncate(last, 400)),
 				schema.UserMessage("上次提交未通过校验："+perr.Error()+
