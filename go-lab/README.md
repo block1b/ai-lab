@@ -51,6 +51,8 @@ go-lab/
     ├── mcpclient/        # 桥接包：远程 MCP 工具 → Eino InvokableTool
     ├── mcpcheck/         # MCP Client 联调 CLI（零成本）
     └── cmd/              # --tools / --selftest / --mode / --mcp
+└── stage5/               # 工程化：四种模式生产完善方案（W13-14，仅计划未实现）
+    └── README.md         # ReAct / Plan / Supervisor / Stateful 四套方案 + 任务清单 + 验收
 ```
 
 ## 三、Go vs Python 概念对照（重点）
@@ -197,4 +199,4 @@ go run ./stage4/cmd --mode stateful --thread u1 "第一问"        # 有状态�
 
 - Python 版是**主线学习材料**（资料、教程最丰富），Go 版是**对照实现**（Eino 是 Go 生态生产首选）。
 - 两份语料、验收指标、设计思路一致，方便逐段比对"同一个 RAG 在两种语言里怎么写"。
-- 后续阶段 5-6（工程化上线）两个版本可以各自独立推进。
+- 后续阶段 5-6（工程化上线）两个版本可以各自独立推进。Go 版阶段 5 的工程化计划见 `stage5/README.md`——四种 Agent 模式（ReAct / Plan / Supervisor / Stateful）的生产完善方案，按打卡表第 13-14 周对齐，当前仅计划未改代码。

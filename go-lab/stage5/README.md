@@ -1,0 +1,231 @@
+# 阶段 5｜工程化：四种 Agent 模式的生产完善方案
+
+> 定位：本阶段是 go-lab stage4 四个教学样例的**生产化改造计划**，对应打卡表第 13-14 周（约 40h）。  
+> 状态：**仅计划，暂未改代码**。所有方案均基于 Go + Eino v0.9.23，不套用 Python LangChain 的组件名。  
+> 相关：`stage4/STATEFUL_PRODUCTION_PLAN.md` 是本文件"方案四"的早期独立版本，以本文件为准。
+
+**输入**：stage4 的四个可离线跑通样例（`agent.go` / `planning.go` / `supervisor.go` / `stateful.go`）  
+**输出**：四种模式各自的生产级完善方案（本文为计划，代码待实现）  
+**验收**：成本可量化 / 延迟达标 / 有兜底 / 可观测 / 并发隔离
+
+---
+
+## 一、四种模式对照
+
+| 模式         | 教学样例            | 核心拓扑                           | 生产化首要矛盾                      |
+| ---------- | --------------- | ------------------------------ | ---------------------------- |
+| ReAct      | `agent.go`      | 模型决策 ↔ 工具执行 循环                 | 无状态、工具全量注入、`MaxStep` 只管步数不管钱 |
+| Plan       | `planning.go`   | `plan → execute → summarize` 图 | 解析脆弱、串行无并发、`trace` 单例并发串数据   |
+| Supervisor | `supervisor.go` | Host 分派 → Specialist 并行 → 汇总   | 路由靠自然语言、无失败降级、工具集静态          |
+| Stateful   | `stateful.go`   | Store 存原文 + 读路径窗口/摘要           | 按轮裁剪、长期记忆未串入、内存 Store 重启即丢   |
+
+**分层关系**：三者不是互斥开关，而是分层组合——Supervisor 在最外层分派，Specialist 内部可以是 Plan 图或 ReAct，Stateful 作为横切包装提供会话状态。生产常见链路为 `Supervisor 路由 → Plan 拆解 → ReAct 执行 → Stateful 管上下文`；但每多一层就多一次 LLM 调用和失败面，简单任务优先单 ReAct。
+
+### 模式全景：这四种不是全部
+
+以下按四个维度归类常见 Agent 模式，**√** 表示已在 stage4 落地，其余为本工程未覆盖的扩展模式：
+
+| 维度         | 已落地（√）                     | 其他常见模式（未覆盖）                          |
+| ---------- | -------------------------- | ------------------------------------ |
+| 单体推理       | √ ReAct、√ Plan & Execute   | 反思修正（Reflexion）、ToT / CoT            |
+| 多 Agent 拓扑 | √ Supervisor               | 路由分发（Router）、编排器-工人、辩论 / 投票          |
+| 工作流        | —                          | 提示链（Prompt chaining）、评估-优化、并行执行、人在回路 |
+| 横切能力       | √ Stateful / Memory、√ 工具调用 | 护栏过滤、可观测                             |
+
+**为什么并列成"四种"**：它们分属不同维度，不是同一套分类——ReAct / Plan 是单体推理范式，Supervisor 是多 Agent 拓扑，Stateful 严格说是会话状态横切层。学习路径为了逐一实现核心机制而归并，不是穷举。
+
+**为什么只挑这四种**：覆盖了从单体到多体的核心原语，组合起来能搭出大部分应用；其余模式多是变体或组合——Evaluator-Optimizer = 两 Agent + 一次 Reflect，Router 是 Supervisor 的简化版。Eino 另有 `chain` / `parallel` / `graph` 等编排原语，但 stage4 掌握这四种已足够支撑 stage5 工程化，不必为凑齐模式而扩样例。
+
+---
+
+## 二、方案一：ReAct（`agent.go`）生产完善
+
+> **实现位置**：本目录即 stage5 的主实现，`package main`，与所有其他 stage 零引用、完全自包含。
+> `copilot/` 是早期参考副本，不再更新；`COMPARISON.md` 是当时的历史对比快照，不再新增内容。
+>
+> **文件结构**（按职责拆分，一文件一关注点）：
+>
+> | 文件 | 职责 |
+> |---|---|
+> | `main.go` | CLI 入口、flag、trace 打印 |
+> | `selftest.go` | 离线自测（零成本） |
+> | `runtime.go` | Agent 组装与单轮 `run` 编排 |
+> | `session.go` | 会话状态：threadID 隔离、只追加原文 |
+> | `memory.go` | 读路径窗口裁剪 + 摘要前置 |
+> | `budget.go` | token 预算裁剪 + 真实 token 记账 |
+> | `middleware.go` | 工具治理：幂等、错误分级、超时、trace |
+> | `trace.go` | 每次 Run 独立的可观测记录 |
+> | `answer.go` | `submit_answer` 结构化收口与校验 |
+> | `selector.go` | 工具白名单：`bm25Selector`（主）/ `bigramSelector`（对照）/ `hybridSelector`（RRF 融合） |
+> | `bm25.go` | BM25 打分核心，算法对齐 stage3（k1=1.5, b=0.75，中文单字+相邻两字） |
+> | `rrf.go` | RRF 倒数排序融合示例：标准等权 + 加权两种写法（K=60，对齐 stage3） |
+> | `tools.go` / `validate.go` | 财报工具集（内联，不引用 stage4/tools）与入参校验 |
+> | `config.go` | 模型配置（内联，不引用 pkg/config） |
+> | `*_test.go` | 按模块拆分的单元测试，共 17 项 |
+>
+> 验证：`go build ./stage5`、`go test ./stage5 -v`（17 项 PASS）、`go run ./stage5 --selftest`（11 项 PASS）。
+
+**样例现状**：`NewAgent` 用 `react.NewAgent` + `react.AgentConfig{ToolCallingModel, ToolsConfig, MessageModifier, MaxStep}`；`Run` 每次只传当前 question，不带历史。
+
+### 任务清单 · 状态
+
+- [x] 用 `StatefulAgent`（`stateful.go`）包装 ReAct，`GenerateFunc` 用闭包 `func(ctx, msgs){ return ag.Generate(ctx, msgs) }` 适配
+- [x] `buildContext` 读路径复用 `ShortTermMemory.Trim()/Get()`，摘要前置为 SystemMessage
+- [x] 确认 Store 只追加原文，摘要不写入 Store（保持可逆/可回放）
+
+### 任务清单 · 工具治理
+
+- [ ] 按场景做工具白名单/检索，只绑定相关子集，避免全量 `WithTools` 撑大 token 并干扰选择
+- [ ] 给每个 `InvokableTool` 包一层执行器：`context.WithTimeout` + 幂等键 + 错误分级
+- [ ] 可重试错误（网络/限流）才重试；业务错误回填让模型改策略，不做机械重试
+- [ ] 最终答案用结构化收口（提交工具 / Structured Output），强制带数字与来源字段
+
+### 任务清单 · 预算与观测
+
+- [ ] `MaxStep` 之外增加 token 总预算与全局 `context` deadline（步数护栏 ≠ 成本护栏）
+- [ ] 记录每一步的工具名 / 参数 / 耗时 / token，输出可查询的 trace
+
+### 验收标准
+
+- 长对话下组装后的上下文 token 不超预算；工具失败不中断循环且带错误标记；最终答案通过 schema 校验。
+
+---
+
+## 三、方案二：Plan（`planning.go`）生产完善
+
+**样例现状**：`compose.NewGraph` 串 `plan → execute → summarize` 三个 Lambda；`parseSteps` 用正则从输出里抓 JSON；`trace` 是 `BuildPlanGraph` 闭包里的单例 `PlanResult`。
+
+### 任务清单 · 规划可靠性
+
+- [ ] 规划输出改用 Structured Output / 强制 JSON schema，去掉正则抓取，解析失败率纳入监控
+- [ ] 步骤从 `[]string` 升级为 `[]Step{ID, Tool, Args, DependsOn}`，表达依赖而非线性序列
+
+### 任务清单 · 执行与并发
+
+- [ ] 无依赖步骤并发执行（`errgroup`），有依赖按拓扑序调度
+- [ ] 每步加工具 timeout + 可重试错误重试，失败步骤隔离，不让整批失败
+
+### 任务清单 · 断点与一致性
+
+- [ ] 节点间加 checkpoint（Redis / DB，key 用 runID），失败从断点续跑，不从头重来
+- [ ] `trace` 改为每次运行独立实例（通过 context 传递或作为返回值），消除并发串数据——**上线前必须修**
+- [ ] 汇总前做事实核验：答案中的数字必须能在执行结果里找到，缺数据不许编造
+- [ ] 失败步骤显式标注进汇总上下文
+
+### 验收标准
+
+- 并发 10 个 run 时 trace 不串；kill 进程后能从 checkpoint 续跑；并发步骤耗时明显下降。
+
+---
+
+## 四、方案三：Supervisor（`supervisor.go`）生产完善
+
+**样例现状**：`host.NewMultiAgent`，Host 用 ToolCalling 模型把"转交给谁"建模成工具调用；两个 Specialist 各是带工具子集的 ReAct（`MaxStep=6`）。
+
+### 任务清单 · 路由
+
+- [ ] 建路由评测集（每类 30-50 条），量化误派率
+- [ ] `IntendedUse` 写成可判定的输入输出契约，不用含糊自然语言
+- [ ] 不确定时兜底给单 ReAct 或反问，不硬派
+
+### 任务清单 · 专家协同
+
+- [ ] 专家输出结构化 `{answer, evidence, source, confidence}`，Host 只基于 evidence 汇总
+- [ ] 加共享黑板（按 runID 隔离的 KV），专家写结构化 artifact、后续专家可读，减少重复检索
+- [ ] 专家调用加并发超时 + 熔断；单专家失败降级为"部分答案 + 不可用说明"，不拖垮整体
+- [ ] 按请求上下文动态构造 Specialist 工具集，带权限/租户过滤（替换静态 `filterTools`）
+
+### 任务清单 · 防失控
+
+- [ ] 循环检测：Host 反复派同一专家时熔断；设总步数与总 token 上限
+- [ ] 每个 span 带 specialist 标识，能定位是哪一环慢或错
+
+### 验收标准
+
+- 路由评测集达标；故障注入下单专家失败仍返回带说明的部分答案；并发调用 trace 不串。
+
+---
+
+## 五、方案四：Stateful（`stateful.go`）生产完善
+
+**样例现状**：`SessionStore` 是内存 map、按"轮"裁剪、摘要器未接 LLM、长期记忆自测里空转。详细背景见 `stage4/STATEFUL_PRODUCTION_PLAN.md`。
+
+### 第 1 步：token 预算裁剪（替代按轮裁剪）
+
+- [ ] 新增 `TokenEstimator` 接口（离线 `len([]rune)/4` 粗估，线上换 tiktoken 精确计数）
+- [ ] `buildContext` 改为从新到旧累加 token，超预算才淘汰最早一轮并触发摘要；`windowTurns` 保留为硬上限兜底
+- [ ] 验收：构造"1 条长消息 + 5 条短消息"，断言 prompt token 不超预算；摘要失败降级仍生效
+
+### 第 2 步：长期记忆接入
+
+- [ ] `StatefulAgent` 增加 `memory *LongTermMemory` 与 `extract func(ctx, msgs) ([]string, error)` 可注入字段
+- [ ] 读钩子：`buildContext` 开头按问题 `Recall(ctx, question, k)`，把事实拼成 SystemMessage 放在摘要之前
+- [ ] 写钩子：`RunWithThread` 成功后异步抽取并 `Remember`，独立 goroutine 不阻塞回答；抽取失败只记日志
+- [ ] 防污染：只在出现结论信号（用户偏好、显式确认、稳定数字）时写入，不能每轮都写
+- [ ] 验收：两个 thread 能召回同一事实；抽取出错不影响本轮问答与原文落库
+
+### 第 3 步：Redis SessionStore（带 TTL 滑动续期）
+
+- [ ] 实现 `History/Append/Clear/Len` 同接口，底层换 Redis（复用 `src/redis-lab` 的 go-redis 依赖）
+- [ ] key 用 `agent:session:{threadID}`，value 为消息 JSON 数组；每次访问 `EXPIRE` 刷新 TTL
+- [ ] 冷热分层：超 N 天未访问的会话归档到 DB/对象存储，Redis 侧删除，需要时按 threadID 加载
+- [ ] 并发：同 thread 并发写用 `WATCH` 或 Lua 保证原子性（进程内 `sync.Mutex` 多实例部署失效）
+- [ ] 验收：进程重启后历史仍在；TTL 到期 key 自动消失；归档会话可恢复
+
+### 验收标准
+
+- Store 不裁剪原文、摘要前置、失败降级、thread 隔离四项回归测试保持通过。
+
+---
+
+## 六、横向工程化清单（对应打卡表阶段 5）
+
+以下四类不绑定某个模式，是四种方案共用的底座，建议**先做这一层**，再按业务复杂度选模式。
+
+### 成本
+
+- [ ] 实现单次问答 token / 费用统计（复用 `resp.ResponseMeta.Usage`）
+- [ ] 设置月度预算告警与单次调用上限
+
+### 延迟
+
+- [ ] 流式输出（首 token < 2s）
+- [ ] 完整回答 < 8s（并发执行 / 语义缓存）
+- [ ] 加入语义缓存减少重复调用（可复用 stage3 的向量检索）
+
+### 兜底
+
+- [ ] API 超时降级方案
+- [ ] 限流重试方案
+- [ ] 内容违规过滤与友好提示
+- [ ] 绝不让用户看到白屏 / 原始报错
+
+### 可观测
+
+- [ ] 每次调用记录 prompt / token / 耗时 / 工具链
+- [ ] 建立简单日志查询或监控面板，多 Agent 场景带 parent span
+
+---
+
+## 七、实施顺序与进度追踪
+
+**建议顺序**：先横向底座（trace、结构化输出、token 预算）→ 方案四 Stateful → 方案一 ReAct → 方案二 Plan → 方案三 Supervisor。理由：前两项是所有模式的依赖，Supervisor 层数最多、失败面最大，放最后。
+
+| 周次  | 阶段                          | 计划 h | 实际 h | 完成度 | 本周关键产出                      | 状态 |
+| --- | --------------------------- | ---- | ---- | --- | --------------------------- | -- |
+| W13 | 工程化（底座 + Stateful + ReAct）  | 20   |      |     | trace/结构化输出/token 预算 + 方案一四 | ⬜  |
+| W14 | 工程化（Plan + Supervisor + 联调） | 20   |      |     | 方案二三 + 四种模式对照验收             | ⬜  |
+
+> 本表与根目录 `AI应用开发学习计划-打卡表.md` 的 W13/W14 对齐；那份是 Python LangChain 主线，本文件是 Go/Eino 对照线的工程化计划。
+
+---
+
+## 八、明确未覆盖（诚实边界）
+
+以下是本计划**尚未包含**的内容，避免把方案误当成全部落地：
+
+- 人工确认 / 敏感信息过滤（写长期记忆前的内容安全审查）
+- 多租户隔离与配额的完整性（仅在 Supervisor 和 SessionStore 里点出改动点）
+- 真正的监控面板搭建（本计划只到"日志可查询"）
+- 方案二（Plan）、方案三（Supervisor）、方案四（Stateful 三步优化）仍是计划，代码未实施
+- 方案一（ReAct）已按清单实现为 `stage5/` 下的多文件工程，且未用真实 LLM 验证（Key 返回 401），全部为离线验证
