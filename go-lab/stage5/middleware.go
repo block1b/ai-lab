@@ -1,7 +1,10 @@
 // stage5/middleware.go — 工具治理：调用去重、错误分级、超时、trace。
 //
-// 关键约束：工具错误一律转成字符串结果回填（nil error），不返回 error 触发
-// Eino 的 CompositeInterrupt 中断 ReAct 循环——让模型看到错误后自行改策略。
+// 关键约束：工具错误一律转成字符串结果回填（nil error），不返回原生 error。
+// Eino ToolsNode 遇到原生 error（非 interrupt/rerun 类）会让本批所有 ToolMessage
+// 都不产出、当前 Run 直接失败，模型既看不到错误也无法自行改策略；只有
+// interrupt/rerun 类错误才走 CompositeInterrupt 的断点/重跑语义。
+// 这里统一吞掉错误、回填文本，让模型看到失败原因后自行改参数或换工具。
 package main
 
 import (

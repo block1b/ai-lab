@@ -75,10 +75,15 @@ type finalAnswer struct {
 func (a finalAnswer) isRefusal() bool { return a.Status == statusRefuse }
 
 // submitFn 由 utils.InferTool 转成 Eino 工具；只序列化，校验放在外层以形成反馈重试。
+//
+// submit_answer 命中 ToolReturnDirectly：一旦返回原生 error，Eino ToolsNode 会让
+// 本批 ToolMessage 全部不产出、整图直接失败，外层 parseAnswer 与 insufficient_evidence
+// 收口都会被绕过。故与 govMiddleware 同策略——序列化异常也转成字符串结果 + nil error，
+// 回落成一条合法拒答，让流程走到 direct_return，由外层 parseAnswer 兜底。
 func submitFn(_ context.Context, in *submitInput) (string, error) {
 	b, err := json.Marshal(in)
 	if err != nil {
-		return "", err
+		return fmt.Sprintf(`{"status":%q,"conclusion":"答案序列化失败，无法提交","evidence":"无可用数据","source":"submit_answer","confidence":"low"}`, statusRefuse), nil
 	}
 	return string(b), nil
 }
