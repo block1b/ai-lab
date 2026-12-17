@@ -13,9 +13,9 @@ import (
 // 业务错误转成字符串结果回填，不返回 error 触发 CompositeInterrupt 中断 ReAct。
 func TestGovMiddlewareBusinessErrorBackfill(t *testing.T) {
 	trace := newRunTrace("test", &usageAccum{})
-	idem := newIdempotency()
+	cache := newCallCache()
 	mw := govMiddleware(govConfig{
-		ToolTimeout: time.Second, MaxRetry: 1, Backoff: 0, Trace: trace, Idem: idem,
+		ToolTimeout: time.Second, MaxRetry: 1, Backoff: 0, Trace: trace, Cache: cache,
 	})
 	called := 0
 	next := func(_ context.Context, _ *compose.ToolInput) (*compose.ToolOutput, error) {
@@ -40,12 +40,12 @@ func TestGovMiddlewareBusinessErrorBackfill(t *testing.T) {
 	}
 }
 
-// 瞬时错误重试；成功后幂等命中不再执行真实工具。
-func TestGovMiddlewareTransientRetryAndIdempotency(t *testing.T) {
+// 瞬时错误重试；成功后缓存命中不再执行真实工具。
+func TestGovMiddlewareTransientRetryAndCallCache(t *testing.T) {
 	trace := newRunTrace("test", &usageAccum{})
-	idem := newIdempotency()
+	cache := newCallCache()
 	mw := govMiddleware(govConfig{
-		ToolTimeout: time.Second, MaxRetry: 1, Backoff: 0, Trace: trace, Idem: idem,
+		ToolTimeout: time.Second, MaxRetry: 1, Backoff: 0, Trace: trace, Cache: cache,
 	})
 	called := 0
 	next := func(_ context.Context, _ *compose.ToolInput) (*compose.ToolOutput, error) {
@@ -64,7 +64,7 @@ func TestGovMiddlewareTransientRetryAndIdempotency(t *testing.T) {
 	}
 	out2, err2 := endpoint(context.Background(), in)
 	if err2 != nil || out2.Result != "12.8" || called != 2 {
-		t.Fatalf("相同参数应命中幂等缓存，不再执行工具: called=%d", called)
+		t.Fatalf("相同参数应命中去重缓存，不再执行工具: called=%d", called)
 	}
 	steps := trace.snapshot()
 	if len(steps) != 2 || !steps[1].Cached {
@@ -75,10 +75,10 @@ func TestGovMiddlewareTransientRetryAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestIdemKeyCanonicalOrder(t *testing.T) {
-	a := idemKey("get_metric", `{"year":2024,"metric":"revenue"}`)
-	b := idemKey("get_metric", `{"metric":"revenue","year":2024}`)
+func TestCallCacheKeyCanonicalOrder(t *testing.T) {
+	a := callCacheKey("get_metric", `{"year":2024,"metric":"revenue"}`)
+	b := callCacheKey("get_metric", `{"metric":"revenue","year":2024}`)
 	if a != b {
-		t.Fatal("JSON 键顺序不同应归为同一幂等键")
+		t.Fatal("JSON 键顺序不同应归为同一去重键")
 	}
 }

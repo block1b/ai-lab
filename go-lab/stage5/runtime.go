@@ -42,7 +42,7 @@ type runConfig struct {
 }
 
 // buildAgent 组装带治理中间件的 ReAct Agent，question 参与工具白名单选择。
-func buildAgent(ctx context.Context, rc runConfig, trace *RunTrace, idem *idempotency,
+func buildAgent(ctx context.Context, rc runConfig, trace *RunTrace, cache *callCache,
 	question string) (*react.Agent, []string, error) {
 	temp := float32(0)
 	base, err := newChatModel(ctx, &temp)
@@ -99,7 +99,7 @@ func buildAgent(ctx context.Context, rc runConfig, trace *RunTrace, idem *idempo
 				MaxRetry:    1,
 				Backoff:     100 * time.Millisecond,
 				Trace:       trace,
-				Idem:        idem,
+				Cache:       cache,
 			})},
 		},
 		MessageModifier:    react.NewPersonaModifier(systemPrompt),
@@ -109,12 +109,13 @@ func buildAgent(ctx context.Context, rc runConfig, trace *RunTrace, idem *idempo
 	return ag, names, err
 }
 
-// buildContext 读路径分层：窗口裁剪 + 摘要前置，再交给预算裁剪。
-func buildContext(history []*schema.Message, windowTurns int) []*schema.Message {
+// buildContext 读路径压缩：预算感知的窗口裁剪 + 事实抽取摘要。
+// 压缩主职责在这里完成，Budget.trim 只作最后防线。
+func buildContext(history []*schema.Message, windowTurns, maxTokens int, counter TokenCounter) []*schema.Message {
 	window := newShortTermMemory(windowTurns)
-	window.summarizer = func(dropped []*schema.Message) string {
-		return joinOriginal(dropped)
-	}
+	window.maxTokens = maxTokens
+	window.counter = counter
+	window.summarizer = factExtractor
 	for _, m := range history {
 		window.add(m)
 	}
@@ -125,19 +126,19 @@ func buildContext(history []*schema.Message, windowTurns int) []*schema.Message 
 // run 在指定 thread 里执行一轮问答。
 func run(ctx context.Context, rc runConfig, threadID, question string, maxRetry int) (finalAnswer, *RunTrace, error) {
 	trace := newRunTrace(fmt.Sprintf("%d-%s", time.Now().UnixNano(), threadID), rc.Usage)
-	idem := newIdempotency()
+	cache := newCallCache()
 
 	if rc.Store == nil {
 		return finalAnswer{}, trace, fmt.Errorf("runConfig.Store 不能为空：多轮对话依赖共享的 SessionStore")
 	}
 	store := rc.Store
-	msgs := buildContext(store.History(threadID), store.WindowHint())
+	msgs := buildContext(store.History(threadID), store.WindowHint(), rc.Budget.MaxTokens, rc.Budget.Counter)
 	msgs = append(msgs, schema.UserMessage(question))
-	msgs = rc.Budget.trim(msgs)  // todo
+	msgs = rc.Budget.trim(msgs) // 兜底：压缩后仍超预算时才生效
 
 	var gen generateFunc = rc.Gen
 	if gen == nil {
-		ag, _, err := buildAgent(ctx, rc, trace, idem, question)
+		ag, _, err := buildAgent(ctx, rc, trace, cache, question)
 		if err != nil {
 			return finalAnswer{}, trace, err
 		}
@@ -163,10 +164,16 @@ func run(ctx context.Context, rc runConfig, threadID, question string, maxRetry 
 			return ans, trace, nil
 		}
 		if attempt < maxRetry {
-			// 校验失败反馈给模型重试（Structured Output 的正确闭环）。
+			// 校验失败开放式回灌：不指定"重填 submit_answer"，让模型自行判断
+			// 是补调工具取数还是修正格式，避免为过校验而编数字。
+			// 外层拿不到 submit_answer 的 toolCallID（ToolReturnDirectly 只回传结果），
+			// 故不能伪造 ToolMessage，用带标注的 UserMessage 表达"这是你上次提交的内容"。 ？那toolmsg 什么时候才会有
 			msgs = append(msgs,
-				schema.AssistantMessage(last, nil),
-				schema.UserMessage("上次提交未通过校验："+perr.Error()+"。请重新调用 submit_answer，修正字段。"))
+				schema.UserMessage("这是你上次 submit_answer 提交的内容："+truncate(last, 400)),
+				schema.UserMessage("上次提交未通过校验："+perr.Error()+
+					"。请继续分析：若缺少数据，先调用相应工具获取；然后重新提交符合 schema 的答案。"))
+			// 反馈追加后重新裁剪：入口只裁一次，重试累积会重新撑大上下文。
+			msgs = rc.Budget.trim(msgs)
 		}
 	}
 	return finalAnswer{}, trace, fmt.Errorf("提交 %d 次仍未通过结构化校验，最后输出: %s", maxRetry+1, truncate(last, 200))

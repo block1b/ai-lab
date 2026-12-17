@@ -36,7 +36,10 @@ func (b Budget) estimate(msgs []*schema.Message) int {
 	return total
 }
 
-// trim 永久保留 system，其余从新到旧累加，超预算时丢弃最早的消息。
+// trim 是最后防线：正常情况下读路径 shortTermMemory 已用事实抽取把历史压进预算，
+// 这里只兜底极端情况（摘要注入后仍超、单条消息异常大）。
+// 策略：system 永久保留；其余从新到旧累加，单条超预算则跳过（不 break），
+// 因为更早的消息可能更短、放得下。最新一条（当前问题）无条件保留——丢了它模型无法作答。
 func (b Budget) trim(msgs []*schema.Message) []*schema.Message {
 	if b.MaxTokens <= 0 || b.estimate(msgs) <= b.MaxTokens {
 		return msgs
@@ -57,12 +60,11 @@ func (b Budget) trim(msgs []*schema.Message) []*schema.Message {
 	kept := make([]*schema.Message, 0, len(rest))
 	for i := len(rest) - 1; i >= 0; i-- {
 		c := b.Counter.Count(rest[i].Content)
-		if used+c > b.MaxTokens {
-			// todo：这种裁剪方式可能会丢弃重要的历史消息，尤其是当摘要或预算裁剪发生时，可能会导致回答不准确。需要在裁剪时保留重要信息，或者在预算裁剪时保留关键消息，以确保回答的准确性和完整性。
-			break
+		// 最新一条必须留；更早的若放不下就跳过，继续看更前面的短消息。
+		if i != len(rest)-1 && used+c > b.MaxTokens {
+			continue
 		}
 		used += c
-		// 巧妙的写法：从后往前累加，直到超预算，剩下的就是要保留的消息。
 		kept = append([]*schema.Message{rest[i]}, kept...)
 	}
 	return append(system, kept...)

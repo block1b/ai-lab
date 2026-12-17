@@ -27,6 +27,33 @@ func TestBudgetTrimKeepsSystemAndNewest(t *testing.T) {
 	}
 }
 
+// 最后防线跳过超长条继续累加：更早的短消息能保住，且当前问题必须留。
+func TestBudgetTrimSkipsOversizedKeepsShort(t *testing.T) {
+	b := Budget{MaxTokens: 40, Counter: runeCounter{}}
+	msgs := []*schema.Message{
+		schema.SystemMessage("sys"),
+		schema.UserMessage("短问题"),                              // 更早、短
+		schema.AssistantMessage(strings.Repeat("巨", 200), nil), // 中间、超大
+		schema.AssistantMessage("上轮简短回答", nil),                 // 较近、短
+		schema.UserMessage("当前问题"),                             // 最新、必须留
+	}
+	got := b.trim(msgs)
+	last := got[len(got)-1].Content
+	if last != "当前问题" {
+		t.Fatalf("当前问题必须保留: %q", last)
+	}
+	joined := ""
+	for _, m := range got {
+		joined += m.Content
+	}
+	if !strings.Contains(joined, "短问题") {
+		t.Fatalf("跳过大消息后，更早的短消息应保住: %q", joined)
+	}
+	if strings.Contains(joined, strings.Repeat("巨", 10)) {
+		t.Fatal("超大消息应被跳过")
+	}
+}
+
 func TestUsageAccumAddsEveryCall(t *testing.T) {
 	u := &usageAccum{}
 	u.add(10, 5)

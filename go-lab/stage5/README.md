@@ -51,9 +51,9 @@
 > | `selftest.go` | 离线自测（零成本） |
 > | `runtime.go` | Agent 组装与单轮 `run` 编排 |
 > | `session.go` | 会话状态：threadID 隔离、只追加原文 |
-> | `memory.go` | 读路径窗口裁剪 + 摘要前置 |
-> | `budget.go` | token 预算裁剪 + 真实 token 记账 |
-> | `middleware.go` | 工具治理：幂等、错误分级、超时、trace |
+> | `memory.go` | 读路径预算感知裁剪 + 事实抽取压缩（`factExtractor`） |
+> | `budget.go` | 最后防线裁剪（跳过超长条）+ 真实 token 记账 |
+> | `middleware.go` | 工具治理：调用去重缓存、错误分级、超时、trace |
 > | `trace.go` | 每次 Run 独立的可观测记录 |
 > | `answer.go` | `submit_answer` 结构化收口与校验 |
 > | `selector.go` | 工具白名单：`bm25Selector`（主）/ `bigramSelector`（对照）/ `hybridSelector`（RRF 融合） |
@@ -61,9 +61,10 @@
 > | `rrf.go` | RRF 倒数排序融合示例：标准等权 + 加权两种写法（K=60，对齐 stage3） |
 > | `tools.go` / `validate.go` | 财报工具集（内联，不引用 stage4/tools）与入参校验 |
 > | `config.go` | 模型配置（内联，不引用 pkg/config） |
-> | `*_test.go` | 按模块拆分的单元测试，共 17 项 |
+> | `*_test.go` | 按模块拆分的单元测试，共 22 项 |
 >
-> 验证：`go build ./stage5`、`go test ./stage5 -v`（17 项 PASS）、`go run ./stage5 --selftest`（11 项 PASS）。
+> 验证：`go build ./stage5`、`go test ./stage5 -v`（22 项 PASS）、`go run ./stage5 --selftest`（12 项 PASS）。
+> 历次改动 diff：`CHANGES.diff`（三处 review 修正）、`CHANGES_BC.diff`（预算裁剪 B+C 重构）。
 
 **样例现状**：`NewAgent` 用 `react.NewAgent` + `react.AgentConfig{ToolCallingModel, ToolsConfig, MessageModifier, MaxStep}`；`Run` 每次只传当前 question，不带历史。
 
@@ -150,11 +151,13 @@
 
 **样例现状**：`SessionStore` 是内存 map、按"轮"裁剪、摘要器未接 LLM、长期记忆自测里空转。详细背景见 `stage4/STATEFUL_PRODUCTION_PLAN.md`。
 
-### 第 1 步：token 预算裁剪（替代按轮裁剪）
+### 第 1 步：token 预算裁剪（替代按轮裁剪）— 已在 stage5 实现
 
-- [ ] 新增 `TokenEstimator` 接口（离线 `len([]rune)/4` 粗估，线上换 tiktoken 精确计数）
-- [ ] `buildContext` 改为从新到旧累加 token，超预算才淘汰最早一轮并触发摘要；`windowTurns` 保留为硬上限兜底
-- [ ] 验收：构造"1 条长消息 + 5 条短消息"，断言 prompt token 不超预算；摘要失败降级仍生效
+- [x] 新增 `TokenCounter` 接口（离线 `runeCounter` 粗估，线上可换 tiktoken 精确计数），见 `budget.go`
+- [x] `buildContext` 改为预算感知的窗口裁剪：超轮数**或**超 token 都淘汰最早一轮，被淘汰内容经 `factExtractor` 事实抽取压缩进摘要；`windowTurns` 保留为硬上限兜底
+- [x] 摘要自带上限 `capSummary`（占预算一半、按事实行丢弃），因为摘要作为 system 会被 `Budget.trim` 永久保留；无数字时降级为原文拼接，不凭空丢信息
+- [x] `Budget.trim` 退化为最后防线：单条超预算跳过而非 break，当前问题无条件保留
+- [x] 验收：`TestShortTermMemoryBudgetDrivenTrim` / `TestFactExtractorCompresses` / `TestBudgetTrimSkipsOversizedKeepsShort` + 自测"压缩而非丢弃"项
 
 ### 第 2 步：长期记忆接入
 

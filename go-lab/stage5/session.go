@@ -15,7 +15,7 @@ const defaultWindowTurns = 6
 
 type SessionStore struct {
 	mu         sync.RWMutex
-	sessions   map[string][]*schema.Message  // todo redis(threadID) -> list<message>
+	sessions   map[string][]*schema.Message // todo redis(threadID) -> list<message>
 	windowHint int
 }
 

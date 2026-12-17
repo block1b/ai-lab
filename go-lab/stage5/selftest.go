@@ -32,10 +32,27 @@ func selfTest() bool {
 	check("预算裁剪", len(trimmed) < len(msgs) && trimmed[0].Role == schema.System && trimmed[len(trimmed)-1].Content == "新问题",
 		fmt.Sprintf("%d→%d 条", len(msgs), len(trimmed)))
 
-	// 2) 幂等键：参数顺序不同规范化后相同。
-	k1 := idemKey("get_metric", `{"year":2024,"metric":"revenue"}`)
-	k2 := idemKey("get_metric", `{"metric":"revenue","year":2024}`)
-	check("幂等键规范化", k1 == k2, k1[:12])
+	// 1b) 读路径压缩：超预算时历史被事实抽取保留，而非直接丢弃。
+	hist := []*schema.Message{
+		schema.UserMessage("2023年营收10亿"),
+		schema.AssistantMessage("结论增长10%", nil),
+		schema.UserMessage("2024年营收12.8亿"),
+		schema.AssistantMessage("结论增长28%，毛利率35%", nil),
+	}
+	built := buildContext(hist, 10, 8, runeCounter{})
+	summaryText := ""
+	for _, m := range built {
+		if m.Role == schema.System {
+			summaryText = m.Content
+		}
+	}
+	check("压缩而非丢弃", summaryText != "" && strings.Contains(summaryText, "事实") && len(built) < len(hist)+1,
+		fmt.Sprintf("摘要=%q 剩余=%d", truncate(summaryText, 50), len(built)))
+
+	// 2) 去重键：参数顺序不同规范化后相同。
+	k1 := callCacheKey("get_metric", `{"year":2024,"metric":"revenue"}`)
+	k2 := callCacheKey("get_metric", `{"metric":"revenue","year":2024}`)
+	check("去重键规范化", k1 == k2, k1[:12])
 
 	// 3) 错误分级。
 	check("错误分级", classify(fmt.Errorf("HTTP 429 rate limit")) == classTransient &&
