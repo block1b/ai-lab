@@ -105,6 +105,7 @@ func executeDAG(ctx context.Context, steps []Step, cfg execConfig, snap *StepSna
 
 	for _, layer := range layers {
 		batch := make([]int, 0, len(layer))
+		resolvedArgs := make(map[int]string, len(layer)) // 插值结果在同层 goroutine 启动前算好，避免并发读 done
 		for _, s := range layer {
 			i := index[s.ID]
 			if results[i] != nil { // 断点命中
@@ -125,6 +126,18 @@ func executeDAG(ctx context.Context, steps []Step, cfg execConfig, snap *StepSna
 				t.add(PlanEvent{Phase: "step", Name: s.ID, Tool: s.Tool, Error: "skipped"})
 				continue
 			}
+			// 数据依赖：把 {{stepID.field}} 换成上游真实输出。此时上一层已结束，
+			// done 只由本循环读取，无并发写。解析失败按业务错误隔离，不调用工具。
+			args, err := resolveArgs(s.Args, done)
+			if err != nil {
+				results[i] = &StepResult{StepID: s.ID, Tool: s.Tool,
+					Error: fmt.Sprintf("(%s) %v", classBusiness, err)}
+				status[s.ID] = "fail"
+				done[s.ID] = results[i]
+				t.add(PlanEvent{Phase: "step", Name: s.ID, Tool: s.Tool, Error: err.Error()})
+				continue
+			}
+			resolvedArgs[i] = args
 			batch = append(batch, i)
 		}
 
@@ -136,6 +149,7 @@ func executeDAG(ctx context.Context, steps []Step, cfg execConfig, snap *StepSna
 			go func(idx int) {
 				defer wg.Done()
 				s := steps[idx]
+				s.Args = resolvedArgs[idx] // 用插值后的参数执行与记账
 				r := runOneStep(ctx, s, cfg)
 				t.add(PlanEvent{Phase: "step", Name: s.ID, Tool: s.Tool, Args: truncatePlan(s.Args, 160),
 					Duration: time.Duration(r.Duration), Error: r.Error, Cached: r.Cached})

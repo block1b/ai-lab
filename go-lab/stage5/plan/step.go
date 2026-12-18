@@ -16,7 +16,7 @@ import (
 type Step struct {
 	ID        string   `json:"id" jsonschema:"required,minLength=1" jsonschema_description:"步骤唯一标识，如 s1"`
 	Tool      string   `json:"tool" jsonschema:"required" jsonschema_description:"要调用的工具名，必须是允许列表中的一个"`
-	Args      string   `json:"args" jsonschema:"required" jsonschema_description:"工具参数，JSON 字符串"`
+	Args      string   `json:"args" jsonschema:"required" jsonschema_description:"工具参数，JSON 字符串；需要上游输出时用 {{步骤id.字段}} 引用"`
 	DependsOn []string `json:"depends_on" jsonschema_description:"依赖的步骤 ID 列表，可为空"`
 }
 
@@ -83,6 +83,7 @@ func topoLayers(steps []Step) ([][]Step, error) {
 	}
 	sort.Strings(ready)
 
+	// 以下是个广度遍历吧？
 	layers := make([][]Step, 0)
 	for len(ready) > 0 {
 		layer := make([]Step, 0, len(ready))

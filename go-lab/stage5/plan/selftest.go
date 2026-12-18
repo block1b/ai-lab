@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -177,6 +178,18 @@ func planSelfTest() bool {
 		}
 	}
 	check("SQL断点", len(sqlResults) == 1 && sqlCached, "SQLite 落盘续跑命中 checkpoint")
+
+	// 12. 数据依赖：下游参数引用上游结构化输出（get_metric.value → growth_rate.current）
+	depSteps := []Step{
+		{ID: "m", Tool: "get_metric", Args: `{"year":2024,"metric":"revenue"}`},
+		{ID: "g", Tool: "growth_rate", Args: `{"current":"{{m.value}}","previous":10}`, DependsOn: []string{"m"}},
+	}
+	depCfg := execConfig{Tools: tools, Timeout: time.Second, MaxRetry: 0}
+	depResults, _ := executeDAG(withTrace(context.Background(), newPlanTrace("dep", nil)), depSteps, depCfg, nil)
+	// revenue=12.8, previous=10 → 增长率 28.0%
+	depOK := len(depResults) == 2 && depResults[0].Error == "" && depResults[1].Error == "" &&
+		strings.Contains(depResults[1].Output, "28.0%")
+	check("参数引用注入", depOK, "get_metric.value 注入 growth_rate.current，算出 28.0%")
 
 	return ok
 }

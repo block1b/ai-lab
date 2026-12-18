@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -167,7 +168,8 @@ func buildTools() (map[string]tool.InvokableTool, error) {
 	if err != nil {
 		return nil, err
 	}
-	metricT, err := utils.InferTool("get_metric", "查询财报结构化指标", metric)
+	metricT, err := utils.InferTool("get_metric",
+		"查询财报结构化指标。输出 JSON：{\"year\":数字,\"metric\":字符串,\"value\":数字}；下游可用 {{步骤ID.value}} 引用数值", metric)
 	if err != nil {
 		return nil, err
 	}
@@ -214,7 +216,12 @@ func metric(_ context.Context, in *metricInput) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("参数校验失败: 未知 metric %q", in.Metric)
 	}
-	return fmt.Sprintf("%d 年 %s = %g", in.Year, in.Metric, v), nil
+	// 结构化输出：下游步骤可用 {{步骤ID.value}} 按字段引用，避免从自然语言里抠数字。
+	b, err := json.Marshal(map[string]any{"year": in.Year, "metric": in.Metric, "value": v})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func search(_ context.Context, in *searchInput) (string, error) {

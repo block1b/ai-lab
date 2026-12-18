@@ -105,18 +105,19 @@
 > | 文件 | 职责 |
 > | --- | --- |
 > | `step.go` | `Step{ID,Tool,Args,DependsOn}` + `planInput` 严格 schema；DAG 校验（重复/悬空/环/工具白名单）+ Kahn 拓扑分层 |
-> | `plan.go` | 规划节点：`submit_plan` 严格工具调用替代正则；解析/校验失败回灌重试，失败次数进 trace |
-> | `executor.go` | 拓扑分层并发（`sync.WaitGroup`，等价 errgroup）、工具 timeout + transient 重试、失败隔离、每步写 checkpoint；执行前查工具缓存 |
+> | `plan.go` | 规划节点：`submit_plan` 严格工具调用替代正则；把注册工具集的 `Info()` 序列化进 prompt 作为工具目录（不注册到 `WithTools`，仅文本上下文）；解析/校验失败回灌重试，失败次数进 trace |
+> | `executor.go` | 拓扑分层并发（`sync.WaitGroup`，等价 errgroup）、工具 timeout + transient 重试、失败隔离、每步写 checkpoint；同层启动前解析参数引用，失败不调工具；执行前查工具缓存 |
+> | `resolve.go` | 参数引用解析：`{{步骤id.字段}}` 执行时注入上游输出（数字保持类型、文本可内嵌拼接）；未完成的引用按业务错误隔离 |
 > | `checkpoint.go` | `StepSnapshot` / `StepResult`（含 `Cached`）+ `CheckpointStore` 接口 + mem/file 实现 |
 > | `checkpoint_sql.go` | SQL 断点：MySQL（`ON DUPLICATE KEY UPDATE`）与 SQLite（`ON CONFLICT`）共用 CRUD；version 审计、Purge 清理 |
 > | `cache.go` | `ToolCache` 接口 + mem LRU(TTL) / Redis(go-redis v9) 实现；key 规范化哈希、缓存故障降级为 miss |
 > | `verify.go` | 事实核验（答案数字必须在执行结果里）+ 失败步骤显式标注进汇总上下文 |
 > | `graph.go` | `compose.NewGraph` 串 plan→execute→summarize；上下文经 ctx 传，不用闭包单例 |
 > | `runtime.go` | `runConfig`、默认 plan/sumFn、`run()` 每次新建 trace + runID；注入 Cache/CacheTTL/白名单 |
-> | `infra.go` | 内联模型配置、token 记账、工具集、入参校验（不引用 stage4/pkg） |
+> | `infra.go` | 内联模型配置、token 记账、工具集（get_metric 输出结构化 JSON 供引用）、入参校验（不引用 stage4/pkg） |
 > | `trace.go` | 每次 Run 独立 `PlanTrace`，`withTrace` 经 ctx 下发，天然并发隔离 |
-> | `main.go` / `selftest.go` | CLI（`--cp-driver` / `--cache` 切换后端）/ 离线自测 15 项 |
-> | `*_test.go` | 按模块拆分的单元测试，22 个测试函数 / 43 项断言（含子测试） |
+> | `main.go` / `selftest.go` | CLI（`--cp-driver` / `--cache` 切换后端）/ 离线自测 16 项 |
+> | `*_test.go` | 按模块拆分的单元测试，37 个测试函数 / 60 项断言（含子测试） |
 
 **样例现状**（已改造）：原 `parseSteps` 正则抓取 → `submit_plan` 严格工具调用；单例 `PlanResult` → 每次 Run 独立的 `PlanTrace`；线性 `[]string` → DAG。
 
@@ -128,6 +129,7 @@
 ### 任务清单 · 执行与并发
 
 - [x] 无依赖步骤并发执行（`sync.WaitGroup`，与 errgroup 等价，避免新增依赖），有依赖按拓扑序调度
+- [x] 数据依赖：`DependsOn` 只管顺序/成败传播，参数里的 `{{步骤id.字段}}` 在执行时注入上游结构化输出（数字保持类型），未完成的引用按业务错误隔离——补上 Plan 模式缺失的数据流
 - [x] 每步加工具 timeout + 可重试错误重试，失败步骤隔离，不让整批失败
 
 ### 任务清单 · 缓存、断点与一致性
@@ -161,7 +163,7 @@ go run ./stage5/plan --cp-driver mysql --cp 'user:pass@tcp(127.0.0.1:3306)/ai_la
 
 ### 验收标准
 
-- `go test ./stage5/plan`（43 项 PASS，含 miniredis 验证 Redis 读写/TTL、SQLite 内存库验证 upsert/版本/Purge）、`go run ./stage5/plan --selftest`（15 项 PASS）。
+- `go test ./stage5/plan`（60 项 PASS，含 miniredis 验证 Redis 读写/TTL、SQLite 内存库验证 upsert/版本/Purge、工具目录注入 prompt、参数引用类型注入与错误边界）、`go run ./stage5/plan --selftest`（16 项 PASS）。
 - 自测覆盖：并发 20 run trace 不串、4 步同层并发耗时 ~100ms（串行需 400ms）、file 断点续跑命中、工具结果缓存跨 run 命中、SQLite 断点续跑命中、编造数字触发拒答。
 - 未用真实 LLM 验证（Key 401），全部为离线验证；MySQL/Redis 真机连接未实测，仅通过驱动编译与 miniredis 协议兼容验证。
 

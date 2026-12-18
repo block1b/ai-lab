@@ -55,7 +55,11 @@ func (rc runConfig) defaultPlanFn(ctx context.Context, question string) ([]Step,
 	if err != nil {
 		return nil, err
 	}
-	return planSteps(ctx, bound, question, rc.PlanRetry)
+	prompt, err := buildPlanPrompt(ctx, rc.Tools)
+	if err != nil {
+		return nil, err
+	}
+	return planSteps(ctx, bound, prompt, question, rc.PlanRetry)
 }
 
 // defaultSumFn 用 Summer 模型做汇总；上下文显式标注失败步骤，prompt 禁止编造。
