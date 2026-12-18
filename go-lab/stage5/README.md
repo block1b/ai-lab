@@ -1,7 +1,7 @@
 # 阶段 5｜工程化：四种 Agent 模式的生产完善方案
 
 > 定位：本阶段是 go-lab stage4 四个教学样例的**生产化改造计划**，对应打卡表第 13-14 周（约 40h）。  
-> 状态：**仅计划，暂未改代码**。所有方案均基于 Go + Eino v0.9.23，不套用 Python LangChain 的组件名。  
+> 状态：方案一（ReAct，`stage5/`）、方案二（Plan，`stage5/plan/`）已实现；方案三、四仍是计划。所有方案基于 Go + Eino v0.9.23，不套用 Python LangChain 的组件名。  
 > 相关：`stage4/STATEFUL_PRODUCTION_PLAN.md` 是本文件"方案四"的早期独立版本，以本文件为准。
 
 **输入**：stage4 的四个可离线跑通样例（`agent.go` / `planning.go` / `supervisor.go` / `stateful.go`）  
@@ -97,28 +97,73 @@
 
 ## 三、方案二：Plan（`planning.go`）生产完善
 
-**样例现状**：`compose.NewGraph` 串 `plan → execute → summarize` 三个 Lambda；`parseSteps` 用正则从输出里抓 JSON；`trace` 是 `BuildPlanGraph` 闭包里的单例 `PlanResult`。
+> **实现位置**：`stage5/plan/`，独立 `package main`，与 stage5 根目录及其他 stage 零引用、完全自包含。  
+> 与方案一同构但目录隔离：两个 `package main` 各有自己的 `buildTools` / `newChatModel` / `usageAccum` 等符号，互不干扰。
+
+> **文件结构**（按职责拆分）：
+
+> | 文件 | 职责 |
+> | --- | --- |
+> | `step.go` | `Step{ID,Tool,Args,DependsOn}` + `planInput` 严格 schema；DAG 校验（重复/悬空/环/工具白名单）+ Kahn 拓扑分层 |
+> | `plan.go` | 规划节点：`submit_plan` 严格工具调用替代正则；解析/校验失败回灌重试，失败次数进 trace |
+> | `executor.go` | 拓扑分层并发（`sync.WaitGroup`，等价 errgroup）、工具 timeout + transient 重试、失败隔离、每步写 checkpoint；执行前查工具缓存 |
+> | `checkpoint.go` | `StepSnapshot` / `StepResult`（含 `Cached`）+ `CheckpointStore` 接口 + mem/file 实现 |
+> | `checkpoint_sql.go` | SQL 断点：MySQL（`ON DUPLICATE KEY UPDATE`）与 SQLite（`ON CONFLICT`）共用 CRUD；version 审计、Purge 清理 |
+> | `cache.go` | `ToolCache` 接口 + mem LRU(TTL) / Redis(go-redis v9) 实现；key 规范化哈希、缓存故障降级为 miss |
+> | `verify.go` | 事实核验（答案数字必须在执行结果里）+ 失败步骤显式标注进汇总上下文 |
+> | `graph.go` | `compose.NewGraph` 串 plan→execute→summarize；上下文经 ctx 传，不用闭包单例 |
+> | `runtime.go` | `runConfig`、默认 plan/sumFn、`run()` 每次新建 trace + runID；注入 Cache/CacheTTL/白名单 |
+> | `infra.go` | 内联模型配置、token 记账、工具集、入参校验（不引用 stage4/pkg） |
+> | `trace.go` | 每次 Run 独立 `PlanTrace`，`withTrace` 经 ctx 下发，天然并发隔离 |
+> | `main.go` / `selftest.go` | CLI（`--cp-driver` / `--cache` 切换后端）/ 离线自测 15 项 |
+> | `*_test.go` | 按模块拆分的单元测试，22 个测试函数 / 43 项断言（含子测试） |
+
+**样例现状**（已改造）：原 `parseSteps` 正则抓取 → `submit_plan` 严格工具调用；单例 `PlanResult` → 每次 Run 独立的 `PlanTrace`；线性 `[]string` → DAG。
 
 ### 任务清单 · 规划可靠性
 
-- [ ] 规划输出改用 Structured Output / 强制 JSON schema，去掉正则抓取，解析失败率纳入监控
-- [ ] 步骤从 `[]string` 升级为 `[]Step{ID, Tool, Args, DependsOn}`，表达依赖而非线性序列
+- [x] 规划输出改用 Structured Output / 强制 JSON schema，去掉正则抓取，解析失败率纳入监控
+- [x] 步骤从 `[]string` 升级为 `[]Step{ID, Tool, Args, DependsOn}`，表达依赖而非线性序列
 
 ### 任务清单 · 执行与并发
 
-- [ ] 无依赖步骤并发执行（`errgroup`），有依赖按拓扑序调度
-- [ ] 每步加工具 timeout + 可重试错误重试，失败步骤隔离，不让整批失败
+- [x] 无依赖步骤并发执行（`sync.WaitGroup`，与 errgroup 等价，避免新增依赖），有依赖按拓扑序调度
+- [x] 每步加工具 timeout + 可重试错误重试，失败步骤隔离，不让整批失败
 
-### 任务清单 · 断点与一致性
+### 任务清单 · 缓存、断点与一致性
 
-- [ ] 节点间加 checkpoint（Redis / DB，key 用 runID），失败从断点续跑，不从头重来
-- [ ] `trace` 改为每次运行独立实例（通过 context 传递或作为返回值），消除并发串数据——**上线前必须修**
-- [ ] 汇总前做事实核验：答案中的数字必须能在执行结果里找到，缺数据不许编造
-- [ ] 失败步骤显式标注进汇总上下文
+- [x] 工具结果缓存：Redis（go-redis v9）为主、mem LRU 为本地/测试；key = 工具名 + 参数规范化哈希，只缓存确定性只读工具，错误不缓存，缓存故障降级为 miss
+- [x] 节点间加 checkpoint：MySQL（生产）/ SQLite（单机）/ file（本地）/ mem（单测）四种实现共用 `CheckpointStore` 接口，key=runID，失败从断点续跑
+- [x] `trace` 改为每次运行独立实例（经 context 传递），消除并发串数据；缓存命中与断点命中分别标记 `Cached`
+- [x] 汇总前做事实核验：答案中的数字必须能在执行结果里找到，缺数据拒答出口
+- [x] 失败步骤显式标注进汇总上下文
+
+### 后端选型建议
+
+| 场景 | 断点存储 | 工具缓存 | 理由 |
+| --- | --- | --- | --- |
+| 离线自测 / 单测 | mem | mem | 零外部依赖，进程内隔离 |
+| 本地开发、单机长期运行 | sqlite | mem | 纯 Go 驱动无 cgo；SQLite 单连接串行写，避免锁竞争 |
+| 生产多实例部署 | mysql | redis | 断点需持久化与跨实例续跑；缓存跨实例共享且可设 TTL 自动失效 |
+| 本地多进程联调 | file | mem/off | file 原子替换够用，缓存不必跨进程 |
+
+**缓存与断点的边界**：缓存丢了只是多算一次，不破坏正确性（工具须确定性只读）；断点决定续跑正确性，优先保证持久化。故 Redis 连接失败在启动时直接报错，不静默降级到 mem。
+
+**CLI 示例**：
+
+```bash
+go run ./stage5/plan --selftest                                    # 离线自测
+go run ./stage5/plan --cp-driver mem --cache mem "2024年营收"        # 默认
+go run ./stage5/plan --cp-driver sqlite --cp 'file:./plan.db' "问题" # 单机持久化
+go run ./stage5/plan --cp-driver mysql --cp 'user:pass@tcp(127.0.0.1:3306)/ai_lab?parseTime=true' \
+  --cache redis --redis-addr 127.0.0.1:6379 --cache-ttl 10m --run r1 "问题"
+```
 
 ### 验收标准
 
-- 并发 10 个 run 时 trace 不串；kill 进程后能从 checkpoint 续跑；并发步骤耗时明显下降。
+- `go test ./stage5/plan`（43 项 PASS，含 miniredis 验证 Redis 读写/TTL、SQLite 内存库验证 upsert/版本/Purge）、`go run ./stage5/plan --selftest`（15 项 PASS）。
+- 自测覆盖：并发 20 run trace 不串、4 步同层并发耗时 ~100ms（串行需 400ms）、file 断点续跑命中、工具结果缓存跨 run 命中、SQLite 断点续跑命中、编造数字触发拒答。
+- 未用真实 LLM 验证（Key 401），全部为离线验证；MySQL/Redis 真机连接未实测，仅通过驱动编译与 miniredis 协议兼容验证。
 
 ---
 
@@ -220,7 +265,7 @@
 | 周次  | 阶段                          | 计划 h | 实际 h | 完成度 | 本周关键产出                      | 状态 |
 | --- | --------------------------- | ---- | ---- | --- | --------------------------- | -- |
 | W13 | 工程化（底座 + Stateful + ReAct）  | 20   |      |     | trace/结构化输出/token 预算 + 方案一四 | ⬜  |
-| W14 | 工程化（Plan + Supervisor + 联调） | 20   |      |     | 方案二三 + 四种模式对照验收             | ⬜  |
+| W14 | 工程化（Plan + Supervisor + 联调） | 20   |      |     | 方案二已实现（`stage5/plan/`），方案三待做       | ⬜  |
 
 > 本表与根目录 `AI应用开发学习计划-打卡表.md` 的 W13/W14 对齐；那份是 Python LangChain 主线，本文件是 Go/Eino 对照线的工程化计划。
 
@@ -233,5 +278,6 @@
 - 人工确认 / 敏感信息过滤（写长期记忆前的内容安全审查）
 - 多租户隔离与配额的完整性（仅在 Supervisor 和 SessionStore 里点出改动点）
 - 真正的监控面板搭建（本计划只到"日志可查询"）
-- 方案二（Plan）、方案三（Supervisor）、方案四（Stateful 三步优化）仍是计划，代码未实施
-- 方案一（ReAct）已按清单实现为 `stage5/` 下的多文件工程，且未用真实 LLM 验证（Key 返回 401），全部为离线验证
+- 方案三（Supervisor）、方案四（Stateful 三步优化）仍是计划，代码未实施
+- 方案一（ReAct，`stage5/`）、方案二（Plan，`stage5/plan/`）均已实现，但未用真实 LLM 验证（Key 返回 401），全部为离线验证
+- 方案二的缓存/断点已支持 Redis/MySQL/SQLite，但 Redis/MySQL 真机未实测（离线用 miniredis 与 SQLite 内存库验证）；版本字段仅做审计，未实现 CAS，`--run` 需调用方保证同一 runID 单执行者
