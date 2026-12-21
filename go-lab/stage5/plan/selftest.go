@@ -191,7 +191,149 @@ func planSelfTest() bool {
 		strings.Contains(depResults[1].Output, "28.0%")
 	check("参数引用注入", depOK, "get_metric.value 注入 growth_rate.current，算出 28.0%")
 
+	// 13. 中断→续跑闭环（方案 A）：第一次跑到中途 kill，第二次用同一 runID
+	//     且 planFn 故意返回不同 steps，验证复用旧 DAG、只补跑未完成步骤。
+	checkResumeFromInterruption(check)
+
+	// 14. 断点 CAS：两个执行者基于同一 version 并发写不同步骤，Done 合并不丢。
+	checkCheckpointCAS(check)
+
 	return ok
+}
+
+// checkCheckpointCAS 用两个独立连接模拟两个进程抢同一 runID。
+func checkCheckpointCAS(check func(string, bool, string)) {
+	dsn := fmt.Sprintf("file:selftest-cas-%d?mode=memory&cache=shared&_pragma=busy_timeout(5000)",
+		time.Now().UnixNano())
+	s1, e1 := openSQLiteCheckpoint(dsn)
+	s2, e2 := openSQLiteCheckpoint(dsn)
+	if e1 != nil || e2 != nil {
+		check("断点CAS并发合并", false, fmt.Sprintf("打开测试库失败: %v / %v", e1, e2))
+		return
+	}
+	defer s1.Close()
+	defer s2.Close()
+
+	ctx := context.Background()
+	steps := []Step{{ID: "a", Tool: "get_metric"}, {ID: "b", Tool: "get_metric"}}
+	if err := s1.Save(ctx, &StepSnapshot{RunID: "cas", Question: "q", Steps: steps,
+		Done: map[string]*StepResult{}}); err != nil {
+		check("断点CAS并发合并", false, err.Error())
+		return
+	}
+	b1, _ := s1.Load(ctx, "cas")
+	b2, _ := s2.Load(ctx, "cas")
+	b1.Done["a"] = &StepResult{StepID: "a", Output: "A"}
+	b2.Done["b"] = &StepResult{StepID: "b", Output: "B"}
+
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); errs[0] = s1.Save(ctx, b1) }()
+	go func() { defer wg.Done(); errs[1] = s2.Save(ctx, b2) }()
+	wg.Wait()
+
+	final, _ := s1.Load(ctx, "cas")
+	mergeOK := errs[0] == nil && errs[1] == nil && final != nil &&
+		final.Done["a"] != nil && final.Done["b"] != nil && final.Version == 3
+	detail := "两执行者各写一步，Done 合并、version 单调递增"
+	if final == nil {
+		detail = fmt.Sprintf("回读为空；写错误=%v / %v", errs[0], errs[1])
+	} else {
+		detail = fmt.Sprintf("Done=%d version=%d 写错误=%v / %v", len(final.Done), final.Version, errs[0], errs[1])
+	}
+	check("断点CAS并发合并", mergeOK, detail)
+}
+
+// interruptingCP 模拟"进程在保存第 N 个断点后被 kill"：
+// 前 allowSaves 次 Save 正常落盘，之后丢弃（等价于进程内存态丢失）并触发 onKill。
+type interruptingCP struct {
+	inner      CheckpointStore
+	allowSaves int
+	saves      int
+	onKill     func()
+	mu         sync.Mutex
+}
+
+func (c *interruptingCP) Load(ctx context.Context, runID string) (*StepSnapshot, error) {
+	return c.inner.Load(ctx, runID)
+}
+
+func (c *interruptingCP) Save(ctx context.Context, s *StepSnapshot) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.saves++
+	if c.saves > c.allowSaves {
+		if c.onKill != nil {
+			c.onKill() // 取消第一次 Run 的 ctx，模拟中断
+		}
+		return nil // 丢弃：这一步的结果从未真正落盘
+	}
+	return c.inner.Save(ctx, s)
+}
+
+// checkResumeFromInterruption 走完整 run() 两次，验证断点续跑闭环。
+// 关键点：第二次的 planFn 故意漂移，若机制失效会表现出"用新 DAG 从头跑"。
+func checkResumeFromInterruption(check func(string, bool, string)) {
+	const runID = "resume-e2e"
+	const question = "2024营收"
+	inner := newMemCheckpoint()
+
+	// 第一次 Run：plan 固化 DAG（Save#1）→ m 完成落盘（Save#2）→ g 完成后被 kill（Save#3 丢弃）
+	ctx1, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	killCP := &interruptingCP{inner: inner, allowSaves: 2, onKill: cancel}
+	origSteps := []Step{
+		{ID: "m", Tool: "get_metric", Args: `{"year":2024,"metric":"revenue"}`},
+		{ID: "g", Tool: "growth_rate", Args: `{"current":"{{m.value}}","previous":10}`, DependsOn: []string{"m"}},
+	}
+	rc1 := runConfig{
+		Tools: fakeTools(), CP: killCP, Usage: &usageAccum{}, Timeout: time.Second,
+		planFn: func(_ context.Context, _ string) ([]Step, error) { return origSteps, nil },
+		sumFn: func(ctx context.Context, _ string, _ []*StepResult) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err // 被 kill 后不再汇总 → 第一次 Run 以错误结束
+			}
+			return "2024 年营收 12.8 亿元", nil
+		},
+	}
+	_, _, err1 := run(ctx1, rc1, runID, question)
+
+	snap, snapErr := inner.Load(context.Background(), runID)
+	partial := snapErr == nil && snap != nil && len(snap.Steps) == 2 &&
+		snap.Question == question && snap.Done["m"] != nil && snap.Done["g"] == nil
+	check("中断半途状态", err1 != nil && partial,
+		fmt.Sprintf("第一次 Run 中断(err=%v)，断点固化 2 步、仅 m 落盘、g 未落盘", err1))
+
+	if !partial {
+		return
+	}
+
+	// 第二次 Run：同一 runID，planFn 故意返回完全不同的 steps（模拟 LLM 重规划漂移）
+	rc2 := rc1
+	rc2.CP = inner
+	rc2.planFn = func(_ context.Context, _ string) ([]Step, error) {
+		return []Step{{ID: "zzz", Tool: "rag_search", Args: `{"query":"漂移"}`}}, nil
+	}
+	planCalls := 0
+	counted := rc2.planFn
+	rc2.planFn = func(ctx context.Context, q string) ([]Step, error) {
+		planCalls++
+		return counted(ctx, q)
+	}
+	reply, tr2, err2 := run(context.Background(), rc2, runID, question)
+
+	events := tr2.snapshot()
+	seen := make(map[string]bool, len(events))
+	for _, e := range events {
+		seen[e.Name] = true
+	}
+	// 复用 m（checkpoint 事件）+ 补跑 g（step 事件），漂移的 zzz 不该出现
+	reuseOK := planCalls == 0 && seen["m"] && seen["g"] && !seen["zzz"]
+	snap2, _ := inner.Load(context.Background(), runID)
+	doneOK := snap2 != nil && snap2.Done["m"] != nil && snap2.Done["g"] != nil && snap2.Done["zzz"] == nil
+	check("中断续跑闭环", err2 == nil && reuseOK && doneOK && !reply.Refused,
+		fmt.Sprintf("planFn 调用=%d(应为0)，复用 m/补跑 g、无漂移 zzz，拒答=%v", planCalls, reply.Refused))
 }
 
 // checkConcurrentTraces 并发 20 个 run，各自 trace 只含自己的事件。

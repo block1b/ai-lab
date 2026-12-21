@@ -112,6 +112,19 @@ func run(ctx context.Context, rc runConfig, runID, question string) (planReply, 
 	reqCtx := withTrace(ctx, trace)
 	reqCtx = context.WithValue(reqCtx, runIDCtxKey{}, runID)
 
+	// 方案 A：前置读断点。只要同 runID 的快照已固化 DAG，就注入 request 让
+	// planNode 直接复用——跳过 LLM，也杜绝两次规划结果漂移导致的断点失配。
+	var resume *StepSnapshot
+	if rc.CP != nil {
+		snap, err := rc.CP.Load(reqCtx, runID)
+		if err != nil {
+			return planReply{}, trace, err
+		}
+		if snap != nil && len(snap.Steps) > 0 {
+			resume = snap
+		}
+	}
+
 	if rc.planFn == nil {
 		rc.planFn = rc.defaultPlanFn
 	}
@@ -122,7 +135,7 @@ func run(ctx context.Context, rc runConfig, runID, question string) (planReply, 
 	if err != nil {
 		return planReply{}, trace, err
 	}
-	req := planRequest{Ctx: reqCtx, Question: question}
+	req := planRequest{Ctx: reqCtx, Question: question, Resume: resume}
 	nodeCtx := context.WithValue(reqCtx, requestCtxKey{}, req)
 	reply, err := runnable.Invoke(nodeCtx, req)
 	return reply, trace, err

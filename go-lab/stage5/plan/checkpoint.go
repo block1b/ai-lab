@@ -26,11 +26,14 @@ type StepResult struct {
 }
 
 // StepSnapshot 一个 run 的断点：规划出的 DAG + 已完成步骤结果。
+// Version 是乐观锁版本号：Load 时读出，SQL Save 用它做 CAS（WHERE version = ?），
+// 防止两个进程用同一 runID 时后写者整体覆盖先写者的结果。
 type StepSnapshot struct {
-	RunID   string                 `json:"run_id"`
-	Question string                `json:"question"`
-	Steps   []Step                 `json:"steps"`
-	Done    map[string]*StepResult `json:"done"`
+	RunID    string                 `json:"run_id"`
+	Question string                 `json:"question"`
+	Steps    []Step                 `json:"steps"`
+	Done     map[string]*StepResult `json:"done"`
+	Version  int64                  `json:"version"`
 }
 
 // CheckpointStore 断点存储接口。内存版用于单测并发隔离，文件版用于进程重启续跑。
@@ -60,13 +63,19 @@ func (m *memCheckpoint) Load(_ context.Context, runID string) (*StepSnapshot, er
 func (m *memCheckpoint) Save(_ context.Context, s *StepSnapshot) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.data[s.RunID] = cloneSnapshot(s)
+	c := cloneSnapshot(s)
+	if old := m.data[s.RunID]; old != nil {
+		c.Version = old.Version + 1 // 与 SQL 版一致：每次 Save 版本自增
+	} else {
+		c.Version = 1
+	}
+	m.data[s.RunID] = c
 	return nil
 }
 
 func cloneSnapshot(s *StepSnapshot) *StepSnapshot {
 	c := &StepSnapshot{
-		RunID: s.RunID, Question: s.Question,
+		RunID: s.RunID, Question: s.Question, Version: s.Version,
 		Steps: append([]Step(nil), s.Steps...),
 		Done:  make(map[string]*StepResult, len(s.Done)),
 	}
@@ -116,8 +125,16 @@ func (f *fileCheckpoint) Load(_ context.Context, runID string) (*StepSnapshot, e
 	return &s, nil
 }
 
-func (f *fileCheckpoint) Save(_ context.Context, s *StepSnapshot) error {
-	b, err := json.MarshalIndent(s, "", "  ")
+func (f *fileCheckpoint) Save(ctx context.Context, s *StepSnapshot) error {
+	c := cloneSnapshot(s)
+	if old, err := f.Load(ctx, s.RunID); err != nil {
+		return err
+	} else if old != nil {
+		c.Version = old.Version + 1 // 与 SQL 版一致
+	} else {
+		c.Version = 1
+	}
+	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}

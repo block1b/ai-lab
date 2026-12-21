@@ -20,6 +20,9 @@ import (
 type planRequest struct {
 	Ctx      context.Context
 	Question string
+	// Resume 由 run() 前置 Load 注入：同一 runID 已有快照时复用其中固化的 Steps。
+	// 这样 DAG 在首次规划后就固定，中断重跑不会因 LLM 重新规划而漂移。
+	Resume *StepSnapshot
 }
 
 // planReply 一次运行的输出。
@@ -34,17 +37,48 @@ func buildPlanGraph(rc runConfig) (compose.Runnable[planRequest, planReply], err
 	g := compose.NewGraph[planRequest, planReply]()
 
 	planNode := compose.InvokableLambda(func(ctx context.Context, req planRequest) ([]Step, error) {
-		return rc.planFn(ctx, req.Question)
-	})
-	execNode := compose.InvokableLambda(func(ctx context.Context, steps []Step) ([]*StepResult, error) {
-		req, _ := ctx.Value(requestCtxKey{}).(planRequest)
-		snap, err := rc.CP.Load(ctx, req.runID())
+		// 方案 A 核心：同一 runID 已有固化 DAG → 直接复用，跳过规划 LLM。
+		// 否则重跑时模型重新规划，stepID / args 与旧 Done 失配，断点形同从头跑，
+		// 更糟的是 ID 碰巧相同但内容不同会错误复用旧 Output。
+		if req.Resume != nil && len(req.Resume.Steps) > 0 {
+			if req.Resume.Question != req.Question {
+				return nil, fmt.Errorf("runID %q 已绑定问题 %q，不能改用于 %q；请换一个 runID",
+					req.runID(), req.Resume.Question, req.Question)
+			}
+			t := traceFromCtx(ctx)
+			t.add(PlanEvent{Phase: "plan", Name: "resume", Cached: true}) // Error 留空，不计入 parseFailures
+			return append([]Step(nil), req.Resume.Steps...), nil
+		}
+		steps, err := rc.planFn(ctx, req.Question)
 		if err != nil {
 			return nil, err
 		}
-		if snap == nil {
+		// 规划成功立刻固化 DAG：即使后续执行中途被 kill，下次同 runID
+		// 重跑也能拿到完全相同的 Steps，断点按 stepID 匹配才可靠。
+		if rc.CP != nil {
+			snap := &StepSnapshot{RunID: req.runID(), Question: req.Question,
+				Steps: append([]Step(nil), steps...), Done: make(map[string]*StepResult)}
+			if err := rc.CP.Save(ctx, snap); err != nil {
+				return nil, err
+			}
+		}
+		return steps, nil
+	})
+	execNode := compose.InvokableLambda(func(ctx context.Context, steps []Step) ([]*StepResult, error) {
+		req, _ := ctx.Value(requestCtxKey{}).(planRequest)
+		snap := req.Resume // run() 前置 Load 的结果；直接调用图时为 nil
+		if snap == nil && rc.CP != nil {
+			var err error
+			snap, err = rc.CP.Load(ctx, req.runID())
+			if err != nil {
+				return nil, err
+			}
+		}
+		if snap == nil || len(snap.Steps) == 0 {
 			snap = &StepSnapshot{RunID: req.runID(), Question: req.Question, Steps: steps,
 				Done: make(map[string]*StepResult)}
+		} else {
+			steps = snap.Steps // 以断点固化的 DAG 为准，避免两个节点看到不同步骤
 		}
 		return executeDAG(ctx, steps, rc.execCfg(), snap)
 	})

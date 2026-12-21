@@ -108,16 +108,16 @@
 > | `plan.go` | 规划节点：`submit_plan` 严格工具调用替代正则；把注册工具集的 `Info()` 序列化进 prompt 作为工具目录（不注册到 `WithTools`，仅文本上下文）；解析/校验失败回灌重试，失败次数进 trace |
 > | `executor.go` | 拓扑分层并发（`sync.WaitGroup`，等价 errgroup）、工具 timeout + transient 重试、失败隔离、每步写 checkpoint；同层启动前解析参数引用，失败不调工具；执行前查工具缓存 |
 > | `resolve.go` | 参数引用解析：`{{步骤id.字段}}` 执行时注入上游输出（数字保持类型、文本可内嵌拼接）；未完成的引用按业务错误隔离 |
-> | `checkpoint.go` | `StepSnapshot` / `StepResult`（含 `Cached`）+ `CheckpointStore` 接口 + mem/file 实现 |
-> | `checkpoint_sql.go` | SQL 断点：MySQL（`ON DUPLICATE KEY UPDATE`）与 SQLite（`ON CONFLICT`）共用 CRUD；version 审计、Purge 清理 |
+> | `checkpoint.go` | `StepSnapshot`（含 `Version` 乐观锁版本）/ `StepResult`（含 `Cached`）+ `CheckpointStore` 接口 + mem/file 实现（各实现 Save 均自增 version） |
+> | `checkpoint_sql.go` | SQL 断点：读-合并-条件写的 CAS（MySQL/SQLite 共用的 `UPDATE ... WHERE version=?`，冲突重试）；Steps/Question 以首次固化为准，Done 逐项合并；Purge 清理 |
 > | `cache.go` | `ToolCache` 接口 + mem LRU(TTL) / Redis(go-redis v9) 实现；key 规范化哈希、缓存故障降级为 miss |
 > | `verify.go` | 事实核验（答案数字必须在执行结果里）+ 失败步骤显式标注进汇总上下文 |
-> | `graph.go` | `compose.NewGraph` 串 plan→execute→summarize；上下文经 ctx 传，不用闭包单例 |
-> | `runtime.go` | `runConfig`、默认 plan/sumFn、`run()` 每次新建 trace + runID；注入 Cache/CacheTTL/白名单 |
+> | `graph.go` | `compose.NewGraph` 串 plan→execute→summarize；上下文经 ctx 传；planNode 命中快照复用固化 DAG（校验 Question 一致、跳过 LLM），首次规划后立刻 Save 固化，execNode 以快照 Steps 为准 |
+> | `runtime.go` | `runConfig`、默认 plan/sumFn、`run()` 每次新建 trace + runID；前置 Load 断点注入 `planRequest.Resume`；注入 Cache/CacheTTL/白名单 |
 > | `infra.go` | 内联模型配置、token 记账、工具集（get_metric 输出结构化 JSON 供引用）、入参校验（不引用 stage4/pkg） |
 > | `trace.go` | 每次 Run 独立 `PlanTrace`，`withTrace` 经 ctx 下发，天然并发隔离 |
-> | `main.go` / `selftest.go` | CLI（`--cp-driver` / `--cache` 切换后端）/ 离线自测 16 项 |
-> | `*_test.go` | 按模块拆分的单元测试，37 个测试函数 / 60 项断言（含子测试） |
+> | `main.go` / `selftest.go` | CLI（`--cp-driver` / `--cache` 切换后端）/ 离线自测 19 项（含中断→续跑闭环、断点 CAS 并发合并） |
+> | `*_test.go` | 按模块拆分的单元测试，44 个测试函数 / 67 项断言（含子测试）；`resume_test.go` 覆盖 runID 复用冲突，`checkpoint_cas_test.go` 覆盖并发合并/冲突重试/DAG 固化/问题冲突 |
 
 **样例现状**（已改造）：原 `parseSteps` 正则抓取 → `submit_plan` 严格工具调用；单例 `PlanResult` → 每次 Run 独立的 `PlanTrace`；线性 `[]string` → DAG。
 
@@ -136,6 +136,8 @@
 
 - [x] 工具结果缓存：Redis（go-redis v9）为主、mem LRU 为本地/测试；key = 工具名 + 参数规范化哈希，只缓存确定性只读工具，错误不缓存，缓存故障降级为 miss
 - [x] 节点间加 checkpoint：MySQL（生产）/ SQLite（单机）/ file（本地）/ mem（单测）四种实现共用 `CheckpointStore` 接口，key=runID，失败从断点续跑
+- [x] 断点乐观锁（CAS）：`Save` 改为读最新 → 校验问题一致 → 合并 Done → `UPDATE ... WHERE version=?` → 冲突重读重试；多进程抢同一 runID 时各自完成的步骤不互相覆盖，Steps/Question 以首次固化为准
+- [x] 断点固定 DAG（方案 A）：首次规划后立刻把 Steps 固化进快照；`run()` 前置 Load，重跑时复用旧 DAG 并跳过规划 LLM（校验 Question 一致、不一致直接拒绝换 runID），杜绝两次规划漂移导致 stepID/args 与旧 `Done` 失配或错误复用旧 Output
 - [x] `trace` 改为每次运行独立实例（经 context 传递），消除并发串数据；缓存命中与断点命中分别标记 `Cached`
 - [x] 汇总前做事实核验：答案中的数字必须能在执行结果里找到，缺数据拒答出口
 - [x] 失败步骤显式标注进汇总上下文
@@ -163,8 +165,8 @@ go run ./stage5/plan --cp-driver mysql --cp 'user:pass@tcp(127.0.0.1:3306)/ai_la
 
 ### 验收标准
 
-- `go test ./stage5/plan`（60 项 PASS，含 miniredis 验证 Redis 读写/TTL、SQLite 内存库验证 upsert/版本/Purge、工具目录注入 prompt、参数引用类型注入与错误边界）、`go run ./stage5/plan --selftest`（16 项 PASS）。
-- 自测覆盖：并发 20 run trace 不串、4 步同层并发耗时 ~100ms（串行需 400ms）、file 断点续跑命中、工具结果缓存跨 run 命中、SQLite 断点续跑命中、编造数字触发拒答。
+- `go test ./stage5/plan`（67 项 PASS，含 miniredis 验证 Redis 读写/TTL、SQLite 内存库验证 CAS 合并/冲突重试/DAG 固化/Purge、工具目录注入 prompt、参数引用类型注入与错误边界、runID 复用冲突拒绝）、`go run ./stage5/plan --selftest`（19 项 PASS）。
+- 自测覆盖：并发 20 run trace 不串、4 步同层并发耗时 ~100ms（串行需 400ms）、file 断点续跑命中、工具结果缓存跨 run 命中、SQLite 断点续跑命中、编造数字触发拒答、**中断→续跑闭环**（第一次跑到中途 kill，第二次同 runID 且 planFn 故意漂移，验证 planFn 调用 0 次、复用 m 补跑 g、无漂移步骤）、**断点 CAS 并发合并**（两执行者基于同一 version 各写一步，Done 合并为 2 项、version 到 3）。
 - 未用真实 LLM 验证（Key 401），全部为离线验证；MySQL/Redis 真机连接未实测，仅通过驱动编译与 miniredis 协议兼容验证。
 
 ---
@@ -282,4 +284,4 @@ go run ./stage5/plan --cp-driver mysql --cp 'user:pass@tcp(127.0.0.1:3306)/ai_la
 - 真正的监控面板搭建（本计划只到"日志可查询"）
 - 方案三（Supervisor）、方案四（Stateful 三步优化）仍是计划，代码未实施
 - 方案一（ReAct，`stage5/`）、方案二（Plan，`stage5/plan/`）均已实现，但未用真实 LLM 验证（Key 返回 401），全部为离线验证
-- 方案二的缓存/断点已支持 Redis/MySQL/SQLite，但 Redis/MySQL 真机未实测（离线用 miniredis 与 SQLite 内存库验证）；版本字段仅做审计，未实现 CAS，`--run` 需调用方保证同一 runID 单执行者
+- 方案二的缓存/断点已支持 Redis/MySQL/SQLite，但 Redis/MySQL 真机未实测（离线用 miniredis 与 SQLite 内存库验证）；断点 CAS 已实现并覆盖并发合并，但同一 runID 的 Question 必须与首次规划一致（冲突直接拒绝）；CAS 只保证断点不互相覆盖，不保证同一 stepID 被两个进程重复执行时结果一致——业务上仍应避免多执行者抢同一 runID
