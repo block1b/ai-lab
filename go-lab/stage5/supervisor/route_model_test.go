@@ -104,7 +104,7 @@ func TestModelRouteFnInjectedIntoGraph(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc := offlineRunConfig(newMemBlackboard())
+	rc := offlineRunConfig(newMemBackground())
 	rc.Route = route // 注入点：routeNode 经 routeRequest 优先调用 rc.Route
 
 	reply, tr, err := run(context.Background(), rc, "mr-1", "公司面临哪些风险")
@@ -131,7 +131,7 @@ func TestModelRouteFnLowConfidenceFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc := offlineRunConfig(newMemBlackboard())
+	rc := offlineRunConfig(newMemBackground())
 	rc.Route = route
 	reply, tr, err := run(context.Background(), rc, "mr-2", "营收增长和风险分别如何")
 	if err != nil {
@@ -155,7 +155,7 @@ func TestModelRouteFnParseRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc := offlineRunConfig(newMemBlackboard())
+	rc := offlineRunConfig(newMemBackground())
 	rc.Route = route
 	reply, _, err := run(context.Background(), rc, "mr-3", "2024 年营收是多少")
 	if err != nil {

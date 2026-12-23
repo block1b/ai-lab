@@ -1,6 +1,6 @@
 // supervisor/runtime.go — runConfig 组装与单轮 run 编排。
 //
-// 所有外部依赖（Host 模型 / 专家执行 / 汇总 / 路由 / 黑板 / 熔断）都可在
+// 所有外部依赖（Host 模型 / 专家执行 / 汇总 / 路由 / 背景 / 熔断）都可在
 // runConfig 注入，默认实现用真实模型；离线自测注入桩函数，零成本覆盖全链路。
 package main
 
@@ -30,7 +30,7 @@ type runConfig struct {
 	Perms     map[string]toolPerm
 	AllTools  map[string]tool.InvokableTool
 
-	Blackboard       Blackboard
+	Background       Background
 	Usage            *usageAccum
 	MinConfidence    float64
 	RouteRetry       int
@@ -114,6 +114,10 @@ func run(ctx context.Context, rc *runConfig, runID, question string) (supervisor
 	runRC := *rc
 	runRC.RunID = runID
 	runRC.Question = question
+	// 背景是 run 级协同状态：结束时清理，避免常驻服务按 runID 无限累积。
+	if runRC.Background != nil {
+		defer runRC.Background.Clear(runID)
+	}
 	// 单次 run 独立子账本：模型经 ctx 记账，同时汇总到 rc.Usage（进程级累计）。
 	// 并发 run 互不污染，LoopGuard 的 token 预算也按本次 run 计算。
 	runUsage := newChildUsage(rc.Usage)

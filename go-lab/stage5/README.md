@@ -183,18 +183,18 @@ go run ./stage5/plan --cp-driver mysql --cp 'user:pass@tcp(127.0.0.1:3306)/ai_la
 > | `contract.go` | 可判定 `RouteContract{Inputs,Outputs,Excludes,DependsOn,Use}` + `Match` + `Evidence`（覆盖率/特异性/证据强度）；替换含糊 `IntendedUse`；词表由评测集反向校准 |
 > | `route.go` | Host 路由：严格 schema `submit_route`（specialists/reason/confidence）+ `ToolChoiceForced` 强制工具调用 + 解析重试 + 低置信度兜底；`routeViaModel` + `modelRouteFn` 把真实 Host 模型路由包装成可注入 `runConfig.Route` 的函数 |
 > | `route_eval.go` | 路由评测集（9 条）+ 误派率量化 + `ruleRoute` 确定性契约基线（置信度由证据强度算出，无固定档位）；可注入真实模型路由 |
-> | `blackboard.go` | 共享黑板：按 runID 隔离的 artifact KV，专家写结构化 artifact、后续专家读，减少重复检索；接口留 Redis 替换点 |
+> | `background.go` | 运行背景：按 runID 隔离的 artifact KV，上游专家按契约 `Outputs` 写产出、下层专家按 `DependsOn` 裁剪读取并注入 SystemMessage，排序去重、返回复用 key/字节数；接口留 Redis 替换点 |
 > | `breaker.go` | 每专家跨 run 共享的熔断状态机（closed→open→half-open→closed，`probeInFlight` 限制半开单探针）+ `expertResult` + 降级产物（带不可用说明） |
 > | `tools.go` | 工具集内联副本 + 动态构造：`buildSpecialistTools` 按专家白名单 ∩ 请求租户/scope 双重过滤，替换静态 `filterTools` |
 > | `batch.go` | 分批派发计划：按契约 `DependsOn` 把选中专家做拓扑分层，附着到 `routeDecision.Batches`；规则路由与模型路由共用 |
-> | `executor.go` | 按批次派发（批内 `sync.WaitGroup` 并发、批间串行使黑板稳定可见）+ 单专家 `context.WithTimeout` + 熔断 + 失败隔离降级 + 黑板读写 + span 带 Batch 标识 |
+> | `executor.go` | 按批次派发（批内 `sync.WaitGroup` 并发、批间串行使背景稳定可见）+ 单专家 `context.WithTimeout` + 熔断 + 失败隔离降级 + 按契约读写背景并在 span 记 BackgroundKeys/BackgroundBytes + Batch 标识 |
 > | `answer.go` | 专家结构化输出解析 + Host 只基于 evidence 汇总 + 事实核验（答案数字必须在 evidence 中）+ 拒答出口 |
 > | `loopguard.go` | 循环检测：单专家派发次数上限 + 总步数 + 单次 run token 上限，触发即熔断该专家 |
 > | `graph.go` | `compose.NewGraph` 三节点（route → dispatch → summarize），运行态经 ctx 传，不用闭包单例 |
-> | `runtime.go` | `runConfig`（全依赖可注入）、`run()` 浅拷贝请求级字段 + 每次新建 trace / 子账本、Guard/权限/usage ctx 注入；Breaker 由组装期初始化，`run()` 只读校验不写共享字段 |
-> | `infra.go` / `trace.go` | 内联模型配置与 token 父子账本（ctx 优先记账）/ 每次 Run 独立 `SupTrace`，span 带 parent + specialist 标识，run 结束冻结单次 usage 增量快照 |
+> | `runtime.go` | `runConfig`（全依赖可注入）、`run()` 浅拷贝请求级字段 + 每次新建 trace / 子账本 + defer 清理背景、Guard/权限/usage ctx 注入；Breaker 由组装期初始化，`run()` 只读校验不写共享字段 |
+> | `infra.go` / `trace.go` | 内联模型配置与 token 父子账本（ctx 优先记账）/ 每次 Run 独立 `SupTrace`，span 带 parent + specialist + BackgroundKeys/BackgroundBytes 标识，run 结束冻结单次 usage 增量快照 |
 > | `main.go` / `selftest.go` | CLI（`--eval` 路由评测 / `--selftest` 离线自测 9 项 / `--route=model` 切真实 Host 模型路由）/ 离线自测 |
-> | `*_test.go` | 按模块拆分的单元测试，51 个测试函数 / 51 项 PASS（含端到端 run、故障注入、并发 trace 隔离、规则路由置信度、模型路由注入、分批派发与黑板交接、跨 run 熔断与半开单探针、单次 run usage 增量快照） |
+> | `*_test.go` | 按模块拆分的单元测试，55 个测试函数 / 55 项 PASS（含端到端 run、故障注入、并发 trace 隔离、规则路由置信度、模型路由注入、分批派发与契约背景交接、跨 run 熔断与半开单探针、单次 run usage 增量快照） |
 
 **样例现状**（已改造）：黑盒 `host.NewMultiAgent` → 自建可控三节点图；含糊 `IntendedUse` → 可判定契约 + 评测集；静态工具集 → 按租户/权限动态构造。
 
@@ -207,7 +207,7 @@ go run ./stage5/plan --cp-driver mysql --cp 'user:pass@tcp(127.0.0.1:3306)/ai_la
 ### 任务清单 · 专家协同
 
 - [x] 专家输出结构化 `{answer, evidence, source, confidence}`，解析失败降级 partial；Host 只基于 evidence 汇总，不读专家自由正文
-- [x] 共享黑板（按 runID 隔离的 KV），专家写结构化 artifact、后续专家可读；接口留 Redis 替换点
+- [x] 运行背景（按 runID 隔离的 KV）：有依赖关系的上游专家产出按契约 `Outputs` 写 key，下层专家按 `DependsOn` 裁剪后作为 SystemMessage 注入（无依赖不广播）；排序去重、span 记 BackgroundKeys/BackgroundBytes 复用记录，`run()` 结束清理；接口留 Redis 替换点
 - [x] 分批派发：`routeDecision.Batches` 按契约 `DependsOn` 拓扑分层，批内并发、批间串行，使前一批 evidence 对后一批稳定可见（无依赖时仍单批并发）
 - [x] 专家调用加并发超时（单专家 15s）+ 跨 run 共享熔断状态机（半开 `probeInFlight` 单探针、panic 转降级以释放探测位）；单专家失败降级为带说明的部分答案，不拖垮整体
 - [x] 按请求上下文（租户 + scope）动态构造 Specialist 工具集，白名单 ∩ 权限双重过滤，替换静态 `filterTools`
@@ -220,9 +220,9 @@ go run ./stage5/plan --cp-driver mysql --cp 'user:pass@tcp(127.0.0.1:3306)/ai_la
 
 ### 验收标准
 
-- `go test ./stage5/supervisor`（51 项 PASS）、`go run ./stage5/supervisor --selftest`（9 项 PASS）、`go run ./stage5/supervisor --eval`（9 条评测 0 误派）。
-- 自测覆盖：路由评测 0 误派、契约排除边界、低置信度兜底可达（边缘擦词 0.42 → fallback / 实质命中 0.68 → 直派）、熔断状态机全链路、黑板 runID 隔离、单专家失败降级为部分答案、span 带 specialist 标识、20 并发 run trace 不串、分批派发与黑板稳定交接。
-- 单测额外覆盖：端到端 run（复合问题派两专家）、单意图路由、单专家超时降级、循环熔断、事实核验拒答、`submit_route` 严格 schema、`modelRouteFn` 注入 `routeNode`（严格工具绑定 / `ToolChoiceForced` / 高置信直派 / 低置信兜底 / 解析重试）、`planBatches` 分层（链式/合流/未选中依赖/环降级）、规则与模型路由均附着 `Batches`、黑板跨批可见、熔断跨 run 共享与半开并发单探针、探测 panic 兜底释放探测位、组装期缺失 Breaker 的 fail-fast、连续 run 的 usage 增量快照与父账本累计、失败路径冻结、单次 run 预算隔离与 `meteredModel` ctx 记账优先级。
+- `go test ./stage5/supervisor`（55 项 PASS）、`go run ./stage5/supervisor --selftest`（9 项 PASS）、`go run ./stage5/supervisor --eval`（9 条评测 0 误派）。
+- 自测覆盖：路由评测 0 误派、契约排除边界、低置信度兜底可达（边缘擦词 0.42 → fallback / 实质命中 0.68 → 直派）、熔断状态机全链路、背景 runID 隔离、单专家失败降级为部分答案、span 带 specialist 标识、20 并发 run trace 不串、分批派发与背景稳定交接。
+- 单测额外覆盖：端到端 run（复合问题派两专家）、单意图路由、单专家超时降级、循环熔断、事实核验拒答、`submit_route` 严格 schema、`modelRouteFn` 注入 `routeNode`（严格工具绑定 / `ToolChoiceForced` / 高置信直派 / 低置信兜底 / 解析重试）、`planBatches` 分层（链式/合流/未选中依赖/环降级）、规则与模型路由均附着 `Batches`、契约 `Outputs` 写 key / `DependsOn` 裁剪读取 / 排序去重 / span 复用记录 / 多 Outputs / 兜底 key / run 结束 Clear、熔断跨 run 共享与半开并发单探针、探测 panic 兜底释放探测位、组装期缺失 Breaker 的 fail-fast、连续 run 的 usage 增量快照与父账本累计、失败路径冻结、单次 run 预算隔离与 `meteredModel` ctx 记账优先级。
 - 生产切真实 Host 模型路由：`--route=model`（`buildRunConfig` 调 `modelRouteFn(metered, defaultContracts, minConf, retry)` 注入 `rc.Route`），`routeNode` 无需改动；未用真实 LLM 验证（Key 401），该注入链路已用桩模型离线验证。
 
 ---

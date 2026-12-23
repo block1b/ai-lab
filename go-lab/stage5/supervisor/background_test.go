@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-func TestBlackboardIsolation(t *testing.T) {
-	bb := newMemBlackboard()
+func TestBackgroundIsolation(t *testing.T) {
+	bb := newMemBackground()
 	_ = bb.Write("run-1", "k", "v-from-r1", "researcher")
 	_ = bb.Write("run-2", "k", "v-from-r2", "calculator")
 
@@ -33,8 +33,8 @@ func TestBlackboardIsolation(t *testing.T) {
 	}
 }
 
-func TestBlackboardConcurrent(t *testing.T) {
-	bb := newMemBlackboard()
+func TestBackgroundConcurrent(t *testing.T) {
+	bb := newMemBackground()
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {
 		wg.Add(1)
@@ -48,17 +48,24 @@ func TestBlackboardConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-func TestBoardContext(t *testing.T) {
-	if boardContext(nil, "r") != "" {
-		t.Error("nil 黑板应返回空串")
+func TestBackgroundContext(t *testing.T) {
+	text, keys, n := backgroundContext(nil, "r", []string{"findings"})
+	if text != "" || len(keys) != 0 || n != 0 {
+		t.Error("nil 背景应返回空串")
 	}
-	bb := newMemBlackboard()
-	if boardContext(bb, "empty") != "" {
+	bb := newMemBackground()
+	text, _, _ = backgroundContext(bb, "empty", []string{"findings"})
+	if text != "" {
 		t.Error("空 run 应返回空串")
 	}
 	_ = bb.Write("r", "findings", "风险:汇率波动", "researcher")
-	ctx := boardContext(bb, "r")
-	if !containsSub(ctx, "[researcher]") || !containsSub(ctx, "风险:汇率波动") {
-		t.Errorf("boardContext 格式错误: %s", ctx)
+	text, keys, n = backgroundContext(bb, "r", nil)
+	if text != "" || len(keys) != 0 || n != 0 {
+		t.Error("无依赖（allowedKeys 为空）不应注入任何背景内容")
+	}
+	text, keys, n = backgroundContext(bb, "r", []string{"findings"})
+	if !containsSub(text, "[researcher] findings:") || !containsSub(text, "风险:汇率波动") ||
+		!sameSet(keys, []string{"findings"}) || n != len(text) {
+		t.Errorf("backgroundContext 格式或复用记录错误: text=%q keys=%v bytes=%d", text, keys, n)
 	}
 }

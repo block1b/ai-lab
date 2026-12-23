@@ -18,7 +18,7 @@ func sharedBreakerRunConfig(threshold int, clock *time.Time,
 		{Name: "calculator", Contract: mustContract(defaultContracts, "calculator"), Breaker: b},
 	}
 	rc := &runConfig{
-		Contracts: defaultContracts, Blackboard: newMemBlackboard(), Usage: &usageAccum{},
+		Contracts: defaultContracts, Background: newMemBackground(), Usage: &usageAccum{},
 		MinConfidence: 0.6, SpecialistTimeout: time.Second,
 		MaxSteps: 12, MaxPerExpert: 2, MaxSpecialistStep: 6,
 		Specialist: fn,
@@ -34,7 +34,7 @@ func sharedBreakerRunConfig(threshold int, clock *time.Time,
 func TestBreakerCrossRunShared(t *testing.T) {
 	clock := time.Now()
 	calls := 0
-	fn := func(ctx context.Context, s *specialist, question, board string) (*expertResult, error) {
+	fn := func(ctx context.Context, s *specialist, question, background string) (*expertResult, error) {
 		calls++
 		if calls <= 2 {
 			return nil, fmt.Errorf("下游持续故障")
@@ -75,7 +75,7 @@ func TestBreakerCrossRunShared(t *testing.T) {
 func TestBreakerProbePanicReleasesInFlight(t *testing.T) {
 	clock := time.Now()
 	calls := 0
-	fn := func(ctx context.Context, s *specialist, question, board string) (*expertResult, error) {
+	fn := func(ctx context.Context, s *specialist, question, background string) (*expertResult, error) {
 		calls++
 		switch calls {
 		case 1:
@@ -116,7 +116,7 @@ func TestBreakerProbePanicReleasesInFlight(t *testing.T) {
 func TestRunRejectsUnassembledBreaker(t *testing.T) {
 	clock := time.Now()
 	rc, _ := sharedBreakerRunConfig(1, &clock,
-		func(ctx context.Context, s *specialist, question, board string) (*expertResult, error) {
+		func(ctx context.Context, s *specialist, question, background string) (*expertResult, error) {
 			return &expertResult{Specialist: s.Name, Status: "ok", Evidence: "x"}, nil
 		})
 	rc.specialists[0].Breaker = nil

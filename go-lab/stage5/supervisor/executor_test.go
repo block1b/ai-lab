@@ -91,7 +91,7 @@ func TestLoopGuard(t *testing.T) {
 }
 
 func TestDispatchDegradationAndSpans(t *testing.T) {
-	rc := offlineRunConfig(newMemBlackboard())
+	rc := offlineRunConfig(newMemBackground())
 	tr := newSupTrace("t", rc.Usage)
 	ctx := withSupTrace(context.Background(), tr)
 	ctx = withGuard(ctx, newLoopGuard(12, 0, 2, rc.Usage))
@@ -125,7 +125,7 @@ func TestDispatchDegradationAndSpans(t *testing.T) {
 }
 
 func TestDispatchLoopBlocked(t *testing.T) {
-	rc := offlineRunConfig(newMemBlackboard())
+	rc := offlineRunConfig(newMemBackground())
 	guard := newLoopGuard(12, 0, 1, rc.Usage)
 	tr := newSupTrace("t2", rc.Usage)
 	ctx := withSupTrace(context.Background(), tr)
@@ -138,7 +138,7 @@ func TestDispatchLoopBlocked(t *testing.T) {
 }
 
 func TestSummarizeRefusal(t *testing.T) {
-	rc := offlineRunConfig(newMemBlackboard())
+	rc := offlineRunConfig(newMemBackground())
 	tr := newSupTrace("sum", rc.Usage)
 	ctx := withSupTrace(context.Background(), tr)
 	// 所有专家无 evidence → 拒答

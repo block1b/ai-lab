@@ -81,7 +81,7 @@ func buildRunConfig(ctx context.Context) (*runConfig, error) {
 	}
 	rc := &runConfig{
 		AllTools: all, Perms: defaultToolPerms, Contracts: defaultContracts,
-		Blackboard: newMemBlackboard(), Usage: usage,
+		Background: newMemBackground(), Usage: usage,
 		MinConfidence: *flagMinConf, RouteRetry: 1,
 		SpecialistTimeout: 15 * time.Second,
 		MaxSteps: 12, MaxTokens: 0, MaxPerExpert: 2,

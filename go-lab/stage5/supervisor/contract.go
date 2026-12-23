@@ -5,7 +5,7 @@
 //   - Inputs : 明确接受的问题特征（关键词/模式）
 //   - Outputs: 明确产出的结构化 artifact 类型
 //   - Excludes: 明确不接受的边界，减少跨类误派
-//   - DependsOn: 必须先完成的专家，用于分批派发与黑板交接
+//   - DependsOn: 必须先完成的专家，用于分批派发与背景交接
 // 契约既用于 Host prompt 的机器可读描述，也用于离线路由评测的判定标准。
 package main
 

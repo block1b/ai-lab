@@ -56,12 +56,12 @@ func supervisorSelfTest() bool {
 	closed := b.State() == breakerClosed
 	check("熔断状态机", opened && half && closed, "closed→open→half-open→closed 全链路")
 
-	// 5. 黑板按 runID 隔离 + artifact 复用。
-	bb := newMemBlackboard()
+	// 5. 背景按 runID 隔离 + artifact 复用。
+	bb := newMemBackground()
 	_ = bb.Write("r1", "k", "v", "researcher")
 	_, hit1 := bb.Read("r1", "k")
 	_, hit2 := bb.Read("r2", "k")
-	check("黑板 runID 隔离", hit1 && !hit2, "同 key 跨 run 不串")
+	check("背景 runID 隔离", hit1 && !hit2, "同 key 跨 run 不串")
 
 	// 6. 单专家失败降级为部分答案，不拖垮整体 + span 带 specialist 标识。
 	rc := offlineRunConfig(bb)
@@ -84,24 +84,26 @@ func supervisorSelfTest() bool {
 	// 7. 并发 run trace 不串。
 	check("并发 trace 隔离", concurrentTraceIsolated(), "20 个并发 run 各自独立 span")
 
-	// 8. 分批派发 + 黑板稳定交接：后一批必读到前一批写入的 evidence。
-	brc, boardSeen := batchRunConfig()
+	// 8. 分批派发 + 背景稳定交接：后一批必读到前一批写入的 evidence。
+	brc, backgroundSeen := batchRunConfig()
 	breply, btr, berr := run(context.Background(), brc, "sel-batch", "分析营收增长和风险")
-	if berr == nil && *boardSeen && len(breply.Evidence) == 2 {
+	if berr == nil && *backgroundSeen && len(breply.Evidence) == 2 {
 		spans := btr.SpecialistSpans()
 		ordered := len(spans) == 2 && spans[0].Batch == 1 && spans[1].Batch == 2 &&
-			spans[0].Specialist == "researcher" && spans[1].Specialist == "calculator"
-		check("分批派发与黑板交接", ordered,
-			"2 批串行，calculator 稳定读到 researcher.finding，span.Batch=1→2")
+			spans[0].Specialist == "researcher" && spans[1].Specialist == "calculator" &&
+			spans[0].BackgroundBytes == 0 && spans[1].BackgroundBytes > 0 &&
+			sameSet(spans[1].BackgroundKeys, []string{"text.findings"})
+		check("分批派发与背景交接", ordered,
+			"2 批串行，calculator 按契约复用 text.findings，span.BackgroundKeys 可查，Batch=1→2")
 	} else {
-		check("分批派发与黑板交接", false, fmt.Sprintf("boardSeen=%v evidence=%d err=%v", *boardSeen, len(breply.Evidence), berr))
+		check("分批派发与背景交接", false, fmt.Sprintf("backgroundSeen=%v evidence=%d err=%v", *backgroundSeen, len(breply.Evidence), berr))
 	}
 
 	return ok
 }
 
 // batchRunConfig 构造有显式依赖的离线 runConfig：calculator 依赖 researcher。
-// 返回的 boardSeen 标记后一批是否稳定读到前一批写入黑板的 evidence。
+// 返回的 backgroundSeen 标记后一批是否稳定读到前一批写入背景的 evidence。
 func batchRunConfig() (*runConfig, *bool) {
 	contracts := []RouteContract{
 		{Name: "researcher", Inputs: []string{"风险", "营收", "分析"},
@@ -114,21 +116,26 @@ func batchRunConfig() (*runConfig, *bool) {
 		{Name: "researcher", Contract: contracts[0], Breaker: newBreaker(3, time.Second)},
 		{Name: "calculator", Contract: contracts[1], Breaker: newBreaker(3, time.Second)},
 	}
-	boardSeen := new(bool)
-	specFn := func(ctx context.Context, s *specialist, question, board string) (*expertResult, error) {
+	backgroundSeen := new(bool)
+	specFn := func(ctx context.Context, s *specialist, question, background string) (*expertResult, error) {
 		if s.Name == "researcher" {
 			return &expertResult{Specialist: s.Name, Answer: "2024 年营收 12.8 亿元",
 				Evidence: "2024 年营收 12.8 亿元", Source: "rag_search",
 				Confidence: 0.9, Status: "ok"}, nil
 		}
-		*boardSeen = strings.Contains(board, "[researcher] researcher.finding") &&
-			strings.Contains(board, "12.8")
+		*backgroundSeen = strings.Contains(background, "[researcher] text.findings") &&
+			strings.Contains(background, "12.8")
+		if !*backgroundSeen {
+			return &expertResult{Specialist: s.Name, Answer: "缺少上游检索依据",
+				Evidence: "", Source: "calculate", Confidence: 0, Status: "partial",
+				Note: "未读到依赖的 text.findings"}, nil
+		}
 		return &expertResult{Specialist: s.Name, Answer: "基于检索结果计算增长",
-			Evidence: "营收 12.8 亿元，同比增长 8%", Source: "calculate",
+			Evidence: "基于上游 text.findings 的营收 12.8 亿元，同比增长 8%", Source: "calculate",
 			Confidence: 0.9, Status: "ok"}, nil
 	}
 	rc := &runConfig{
-		Contracts: contracts, Blackboard: newMemBlackboard(), Usage: &usageAccum{},
+		Contracts: contracts, Background: newMemBackground(), Usage: &usageAccum{},
 		MinConfidence: 0.6, RouteRetry: 0, SpecialistTimeout: 2 * time.Second,
 		MaxSteps: 12, MaxPerExpert: 2, MaxSpecialistStep: 6, Specialist: specFn,
 		ReqCtx: requestContext{Tenant: "default", Scopes: map[string]bool{}},
@@ -138,11 +145,11 @@ func batchRunConfig() (*runConfig, *bool) {
 		return withBatches(routeDecision{Specialists: []string{"researcher", "calculator"},
 			Reason: "复合意图", Confidence: 0.9}, contracts), nil
 	}
-	return rc, boardSeen
+	return rc, backgroundSeen
 }
 
 // offlineRunConfig 用注入桩构造离线 runConfig：一个专家失败，一个成功。
-func offlineRunConfig(bb Blackboard) *runConfig {
+func offlineRunConfig(bb Background) *runConfig {
 	usage := &usageAccum{}
 	specs := []*specialist{
 		{Name: "researcher", Contract: mustContract(defaultContracts, "researcher"),
@@ -153,7 +160,7 @@ func offlineRunConfig(bb Blackboard) *runConfig {
 	routeFn := func(ctx context.Context, req supRequest) (routeDecision, error) {
 		return ruleRoute(routeContext{Contracts: defaultContracts, MinConfidence: 0.6}, req.Question)
 	}
-	specFn := func(ctx context.Context, s *specialist, question, board string) (*expertResult, error) {
+	specFn := func(ctx context.Context, s *specialist, question, background string) (*expertResult, error) {
 		if s.Name == "calculator" {
 			return nil, fmt.Errorf("模拟专家故障") // 失败降级
 		}
@@ -162,7 +169,7 @@ func offlineRunConfig(bb Blackboard) *runConfig {
 	}
 	return &runConfig{
 		Contracts: defaultContracts, Perms: defaultToolPerms, AllTools: nil,
-		Blackboard: bb, Usage: usage, MinConfidence: 0.6, RouteRetry: 0,
+		Background: bb, Usage: usage, MinConfidence: 0.6, RouteRetry: 0,
 		SpecialistTimeout: 2 * time.Second, MaxSteps: 12, MaxPerExpert: 2,
 		MaxSpecialistStep: 6,
 		Route: routeFn, Specialist: specFn,
@@ -179,7 +186,7 @@ func concurrentTraceIsolated() bool {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			rc := offlineRunConfig(newMemBlackboard())
+			rc := offlineRunConfig(newMemBackground())
 			runID := fmt.Sprintf("conc-%d", idx)
 			_, tr, err := run(context.Background(), rc, runID, "营收多少")
 			if err != nil {

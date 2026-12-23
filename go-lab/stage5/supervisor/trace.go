@@ -19,6 +19,8 @@ type Span struct {
 	ParentID   int           `json:"parent_id"`   // host span 的 ParentID = 0
 	Phase      string        `json:"phase"`       // route / specialist / summarize / guard
 	Batch      int           `json:"batch,omitempty"` // 派发批次（1-based，单批为 1）
+	BackgroundKeys  []string      `json:"background_keys,omitempty"` // 注入 prompt 的背景 artifact key（复用记录）
+	BackgroundBytes int           `json:"background_bytes,omitempty"` // 注入背景文本的字节数
 	Specialist string        `json:"specialist"`  // 该 span 属于哪个专家（host 为空）
 	Name       string        `json:"name"`
 	Duration   time.Duration `json:"duration"`

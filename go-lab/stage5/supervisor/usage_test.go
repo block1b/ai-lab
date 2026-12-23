@@ -23,7 +23,7 @@ func usageTestConfig(parent *usageAccum, add func(ctx context.Context)) *runConf
 			Source: "rag_search", Confidence: 0.9, Status: "ok"}, nil
 	}
 	return &runConfig{
-		Contracts: defaultContracts, Blackboard: newMemBlackboard(), Usage: parent,
+		Contracts: defaultContracts, Background: newMemBackground(), Usage: parent,
 		MinConfidence: 0.6, RouteRetry: 0, SpecialistTimeout: time.Second,
 		MaxSteps: 12, MaxPerExpert: 2, MaxSpecialistStep: 6,
 		Route: func(_ context.Context, _ supRequest) (routeDecision, error) {

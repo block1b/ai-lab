@@ -109,14 +109,14 @@ func TestModelRouteAttachesBatches(t *testing.T) {
 	}
 }
 
-func TestDispatchBatchesBlackboardVisible(t *testing.T) {
-	rc, boardSeen := batchRunConfig()
+func TestDispatchBatchesBackgroundVisible(t *testing.T) {
+	rc, backgroundSeen := batchRunConfig()
 	reply, tr, err := run(context.Background(), rc, "batch-1", "分析营收增长和风险")
 	if err != nil {
 		t.Fatalf("分批 run 失败: %v", err)
 	}
-	if !*boardSeen {
-		t.Error("后一批 calculator 未稳定读到前一批 researcher 写入黑板的 evidence")
+	if !*backgroundSeen {
+		t.Error("后一批 calculator 未稳定读到前一批 researcher 写入背景的 evidence")
 	}
 	if len(reply.Evidence) != 2 {
 		t.Errorf("应汇总两批专家的 evidence: %+v", reply.Evidence)
@@ -133,7 +133,7 @@ func TestDispatchBatchesBlackboardVisible(t *testing.T) {
 
 func TestDispatchSpecialistsFallbackSingleBatch(t *testing.T) {
 	rc, _ := batchRunConfig()
-	rc.Specialist = func(ctx context.Context, s *specialist, question, board string) (*expertResult, error) {
+	rc.Specialist = func(ctx context.Context, s *specialist, question, background string) (*expertResult, error) {
 		return &expertResult{Specialist: s.Name, Answer: "ok", Evidence: "evidence-" + s.Name,
 			Status: "ok", Confidence: 0.9}, nil
 	}

@@ -1,9 +1,9 @@
 // supervisor/batch.go — 分批派发计划：把契约依赖编译成专家执行批次。
 //
 // Supervisor 默认一次扇出全部专家；当契约声明 DependsOn 时，
-// 按依赖拓扑分层，让前一批先把 evidence 写进黑板、后一批再读黑板，
-// 避免同批并发时黑板交接靠时序竞态。与 Plan 的 DAG 不同：
-// 这里只分层不传参，数据交接靠黑板文本而非精确参数引用。
+// 按依赖拓扑分层，让前一批先发布 evidence 到背景、后一批再作为 SystemMessage 读取，
+// 避免同批并发时背景交接靠时序竞态。与 Plan 的 DAG 不同：
+// 这里只分层不传参，数据交接靠背景文本而非精确参数引用。
 package main
 
 // planBatches 按契约 DependsOn 把 specialists 分成有序批次。

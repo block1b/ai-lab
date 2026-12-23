@@ -10,7 +10,7 @@ import (
 )
 
 func TestRunEndToEnd(t *testing.T) {
-	rc := offlineRunConfig(newMemBlackboard())
+	rc := offlineRunConfig(newMemBackground())
 	reply, tr, err := run(context.Background(), rc, "e2e-1", "营收增长和风险分别如何")
 	if err != nil {
 		t.Fatalf("run 失败: %v", err)
@@ -35,7 +35,7 @@ func TestRunEndToEnd(t *testing.T) {
 }
 
 func TestRunSingleIntent(t *testing.T) {
-	rc := offlineRunConfig(newMemBlackboard())
+	rc := offlineRunConfig(newMemBackground())
 	// researcher 成功、calculator 失败；单意图风险问题只派 researcher → 全成功
 	reply, _, err := run(context.Background(), rc, "e2e-2", "公司有哪些风险")
 	if err != nil {
@@ -59,7 +59,7 @@ func TestRunConcurrentTraceIsolation(t *testing.T) {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			rc := offlineRunConfig(newMemBlackboard())
+			rc := offlineRunConfig(newMemBackground())
 			id := "cc-" + string(rune('a'+n))
 			_, tr, err := run(context.Background(), rc, id, "营收多少")
 			if err != nil {
@@ -89,9 +89,9 @@ func (e *traceMismatch) Error() string {
 }
 
 func TestSpecialistTimeoutDegrades(t *testing.T) {
-	rc := offlineRunConfig(newMemBlackboard())
+	rc := offlineRunConfig(newMemBackground())
 	rc.SpecialistTimeout = 10 * time.Millisecond
-	rc.Specialist = func(ctx context.Context, s *specialist, q, board string) (*expertResult, error) {
+	rc.Specialist = func(ctx context.Context, s *specialist, q, background string) (*expertResult, error) {
 		<-ctx.Done() // 等到超时
 		return nil, ctx.Err()
 	}
