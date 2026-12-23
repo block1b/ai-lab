@@ -5,7 +5,10 @@
 // 作为离线基线，也用于在真实模型上线前验证路由逻辑/契约边界是否被改坏。
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+)
 
 // routeCase 一条带人工标注期望专家的评测样本。
 type routeCase struct {
@@ -40,24 +43,51 @@ type routeContext struct {
 	MinConfidence float64
 }
 
-// ruleRoute 确定性契约路由：按 Match 命中打分，命中多个专家则全派；
-// 无命中返回低置信度决策（触发兜底）。用于离线评测与契约回归。
+// ruleRoute 的确定性置信度参数（全部作用于 Evidence 算出的证据强度，无固定档位）。
+const (
+	routeEdgeCoverageFloor = 0.10 // 覆盖率低于此值视为"仅边缘擦词"
+	routeEdgeHitPenalty    = 0.20 // 边缘擦词惩罚，足以把置信度压到阈值下
+	routeAmbiguityPenalty  = 0.03 // 每多一个竞争专家的歧义惩罚
+)
+
+// ruleRoute 确定性契约路由：按证据强度算置信度，再经 decide 应用阈值。
+// 命中多个专家取最弱证据（木桶效应）并按竞争数罚分；仅边缘擦词一票降权；
+// 无命中返回 0 置信度决策。用于离线评测与契约回归。
 func ruleRoute(rc routeContext, question string) (routeDecision, error) {
-	var hits []string
+	var evs []contractEvidence
 	for _, c := range rc.Contracts {
-		if ok, _ := c.Match(question); ok {
-			hits = append(hits, c.Name)
+		ev := c.Evidence(question)
+		if ev.Excluded == "" && len(ev.Hits) > 0 {
+			evs = append(evs, ev)
 		}
 	}
-	if len(hits) == 0 {
+	if len(evs) == 0 {
 		return routeDecision{Specialists: []string{}, Reason: "无契约命中", Confidence: 0,
 			Fallback: true}, nil
 	}
-	conf := 0.9
-	if len(hits) > 1 {
-		conf = 0.85 // 多专家命中略降置信度
+	// 按证据强度降序：decide 低置信度兜底时 Specialists[0] 即最强专家
+	sort.Slice(evs, func(i, j int) bool { return evs[i].Strength > evs[j].Strength })
+	hits := make([]string, 0, len(evs))
+	minStrength := evs[0].Strength
+	for _, ev := range evs {
+		hits = append(hits, ev.Contract.Name)
+		if ev.Strength < minStrength {
+			minStrength = ev.Strength
+		}
 	}
-	return decide(routeInput{Specialists: hits, Reason: "契约关键词命中", Confidence: conf}, rc.MinConfidence), nil
+	conf := minStrength - routeAmbiguityPenalty*float64(len(evs)-1)
+	if evs[0].Coverage < routeEdgeCoverageFloor {
+		conf -= routeEdgeHitPenalty // 长句里只蹭到一个泛词，证据不足以硬派
+	}
+	if conf < 0 {
+		conf = 0
+	}
+	if conf > 1 {
+		conf = 1
+	}
+	reason := fmt.Sprintf("契约证据命中 coverage=%.2f conf=%.2f", evs[0].Coverage, conf)
+	d := decide(routeInput{Specialists: hits, Reason: reason, Confidence: conf}, rc.MinConfidence)
+	return withBatches(d, rc.Contracts), nil
 }
 
 // sameSet 忽略顺序比较两个专家集合是否相等。

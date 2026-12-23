@@ -35,7 +35,14 @@ func supervisorSelfTest() bool {
 	mNum, _ := cContract.Match("风险与战略展望")
 	check("契约排除边界", !mText && !mNum, "researcher 排除数值词 / calculator 排除文本词")
 
-	// 3. 熔断状态机：连续失败到阈值打开，冷却后 half-open 放行一次。
+	// 3. 低置信度兜底可达：规则路由置信度由证据强度算出，边缘擦词应压到阈值下。
+	rcRoute := routeContext{Contracts: defaultContracts, MinConfidence: 0.6}
+	weak, _ := ruleRoute(rcRoute, "请帮我从这份年度财报里面仔细找一找有没有关于风险方面的任何描述或者提示信息")
+	strong, _ := ruleRoute(rcRoute, "公司面临哪些风险？")
+	check("低置信度兜底可达", weak.Fallback && !strong.Fallback && weak.Confidence < 0.6 && strong.Confidence >= 0.6,
+		fmt.Sprintf("边缘擦词 %.2f→fallback / 实质命中 %.2f→直派", weak.Confidence, strong.Confidence))
+
+	// 4. 熔断状态机：连续失败到阈值打开，冷却后 half-open 放行一次。
 	b := newBreaker(2, 20*time.Millisecond)
 	clock := time.Now()
 	b.now = func() time.Time { return clock }
@@ -49,14 +56,14 @@ func supervisorSelfTest() bool {
 	closed := b.State() == breakerClosed
 	check("熔断状态机", opened && half && closed, "closed→open→half-open→closed 全链路")
 
-	// 4. 黑板按 runID 隔离 + artifact 复用。
+	// 5. 黑板按 runID 隔离 + artifact 复用。
 	bb := newMemBlackboard()
 	_ = bb.Write("r1", "k", "v", "researcher")
 	_, hit1 := bb.Read("r1", "k")
 	_, hit2 := bb.Read("r2", "k")
 	check("黑板 runID 隔离", hit1 && !hit2, "同 key 跨 run 不串")
 
-	// 5. 单专家失败降级为部分答案，不拖垮整体 + span 带 specialist 标识。
+	// 6. 单专家失败降级为部分答案，不拖垮整体 + span 带 specialist 标识。
 	rc := offlineRunConfig(bb)
 	reply, tr, err := run(context.Background(), rc, "sel-fail", "营收多少和风险")
 	if err == nil && reply.Status != "" {
@@ -74,10 +81,64 @@ func supervisorSelfTest() bool {
 		check("span specialist 标识", false, "run 失败")
 	}
 
-	// 6. 并发 run trace 不串。
+	// 7. 并发 run trace 不串。
 	check("并发 trace 隔离", concurrentTraceIsolated(), "20 个并发 run 各自独立 span")
 
+	// 8. 分批派发 + 黑板稳定交接：后一批必读到前一批写入的 evidence。
+	brc, boardSeen := batchRunConfig()
+	breply, btr, berr := run(context.Background(), brc, "sel-batch", "分析营收增长和风险")
+	if berr == nil && *boardSeen && len(breply.Evidence) == 2 {
+		spans := btr.SpecialistSpans()
+		ordered := len(spans) == 2 && spans[0].Batch == 1 && spans[1].Batch == 2 &&
+			spans[0].Specialist == "researcher" && spans[1].Specialist == "calculator"
+		check("分批派发与黑板交接", ordered,
+			"2 批串行，calculator 稳定读到 researcher.finding，span.Batch=1→2")
+	} else {
+		check("分批派发与黑板交接", false, fmt.Sprintf("boardSeen=%v evidence=%d err=%v", *boardSeen, len(breply.Evidence), berr))
+	}
+
 	return ok
+}
+
+// batchRunConfig 构造有显式依赖的离线 runConfig：calculator 依赖 researcher。
+// 返回的 boardSeen 标记后一批是否稳定读到前一批写入黑板的 evidence。
+func batchRunConfig() (*runConfig, *bool) {
+	contracts := []RouteContract{
+		{Name: "researcher", Inputs: []string{"风险", "营收", "分析"},
+			Outputs: []string{"text.findings"}, Use: "检索财报原文"},
+		{Name: "calculator", Inputs: []string{"营收", "分析"},
+			Outputs: []string{"numeric.metric"}, DependsOn: []string{"researcher"},
+			Use: "基于检索发现做数值计算"},
+	}
+	specs := []*specialist{
+		{Name: "researcher", Contract: contracts[0], Breaker: newBreaker(3, time.Second)},
+		{Name: "calculator", Contract: contracts[1], Breaker: newBreaker(3, time.Second)},
+	}
+	boardSeen := new(bool)
+	specFn := func(ctx context.Context, s *specialist, question, board string) (*expertResult, error) {
+		if s.Name == "researcher" {
+			return &expertResult{Specialist: s.Name, Answer: "2024 年营收 12.8 亿元",
+				Evidence: "2024 年营收 12.8 亿元", Source: "rag_search",
+				Confidence: 0.9, Status: "ok"}, nil
+		}
+		*boardSeen = strings.Contains(board, "[researcher] researcher.finding") &&
+			strings.Contains(board, "12.8")
+		return &expertResult{Specialist: s.Name, Answer: "基于检索结果计算增长",
+			Evidence: "营收 12.8 亿元，同比增长 8%", Source: "calculate",
+			Confidence: 0.9, Status: "ok"}, nil
+	}
+	rc := &runConfig{
+		Contracts: contracts, Blackboard: newMemBlackboard(), Usage: &usageAccum{},
+		MinConfidence: 0.6, RouteRetry: 0, SpecialistTimeout: 2 * time.Second,
+		MaxSteps: 12, MaxPerExpert: 2, MaxSpecialistStep: 6, Specialist: specFn,
+		ReqCtx: requestContext{Tenant: "default", Scopes: map[string]bool{}},
+		specialists: specs,
+	}
+	rc.Route = func(ctx context.Context, req supRequest) (routeDecision, error) {
+		return withBatches(routeDecision{Specialists: []string{"researcher", "calculator"},
+			Reason: "复合意图", Confidence: 0.9}, contracts), nil
+	}
+	return rc, boardSeen
 }
 
 // offlineRunConfig 用注入桩构造离线 runConfig：一个专家失败，一个成功。
@@ -103,7 +164,7 @@ func offlineRunConfig(bb Blackboard) *runConfig {
 		Contracts: defaultContracts, Perms: defaultToolPerms, AllTools: nil,
 		Blackboard: bb, Usage: usage, MinConfidence: 0.6, RouteRetry: 0,
 		SpecialistTimeout: 2 * time.Second, MaxSteps: 12, MaxPerExpert: 2,
-		BreakerThreshold: 3, BreakerCooldown: time.Second, MaxSpecialistStep: 6,
+		MaxSpecialistStep: 6,
 		Route: routeFn, Specialist: specFn,
 		ReqCtx: requestContext{Tenant: "default", Scopes: map[string]bool{}},
 		specialists: specs,

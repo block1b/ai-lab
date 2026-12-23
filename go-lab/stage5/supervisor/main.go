@@ -5,6 +5,7 @@
 //	go run ./stage5/supervisor --selftest                # 离线自测，零成本
 //	go test ./stage5/supervisor -v                       # 单元测试，零成本
 //	go run ./stage5/supervisor --eval                    # 路由评测集，零成本
+//	go run ./stage5/supervisor --route=model "分析2024营收和风险"  # 真实 Host 模型路由，需有效 Key
 //	go run ./stage5/supervisor "分析2024营收和风险"        # 真实调用，需有效 Key
 package main
 
@@ -25,6 +26,7 @@ var (
 	flagTenant   = flag.String("tenant", "default", "租户 ID")
 	flagScopes   = flag.String("scopes", "finance:read,corpus:read", "已授予 scope，逗号分隔")
 	flagMinConf  = flag.Float64("min-conf", 0.6, "路由最低置信度，低于则兜底")
+	flagRouteMode = flag.String("route", "rule", "路由实现：rule（契约规则基线）/ model（真实 Host 模型 submit_route）")
 )
 
 func scopesFromCSV(s string) map[string]bool {
@@ -55,35 +57,53 @@ func buildRunConfig(ctx context.Context) (*runConfig, error) {
 	metered := &meteredModel{ToolCallingChatModel: tcm, usage: usage}
 
 	// 注册两类专家 + 各自工具白名单与 persona。
+	// 熔断状态按专家独立、跨 run 共享，必须在组装期初始化（run() 只读不写）。
+	breakerThreshold, breakerCooldown := 3, 30*time.Second
 	specs := []*specialist{
 		{
 			Name:     "researcher",
 			Contract: mustContract(defaultContracts, "researcher"),
 			Persona: personaResearcher,
 			AllowedTools: []string{"rag_search"},
+			Breaker:      newBreaker(breakerThreshold, breakerCooldown),
 		},
 		{
 			Name:     "calculator",
 			Contract: mustContract(defaultContracts, "calculator"),
 			Persona: personaCalculator,
 			AllowedTools: []string{"calculate", "growth_rate", "get_metric"},
+			Breaker:      newBreaker(breakerThreshold, breakerCooldown),
 		},
 	}
 	sumCM, err := newChatModel(ctx, float32Ptr(0))
 	if err != nil {
 		return nil, err
 	}
-	return &runConfig{
+	rc := &runConfig{
 		AllTools: all, Perms: defaultToolPerms, Contracts: defaultContracts,
 		Blackboard: newMemBlackboard(), Usage: usage,
 		MinConfidence: *flagMinConf, RouteRetry: 1,
 		SpecialistTimeout: 15 * time.Second,
 		MaxSteps: 12, MaxTokens: 0, MaxPerExpert: 2,
-		BreakerThreshold: 3, BreakerCooldown: 30 * time.Second, MaxSpecialistStep: 6,
+		MaxSpecialistStep: 6,
 		baseHost: metered, specialists: specs,
 		Sum: defaultSumFn(sumCM),
 		ReqCtx: requestContext{Tenant: *flagTenant, Scopes: scopesFromCSV(*flagScopes)},
-	}, nil
+	}
+	// 生产注入点：routeNode 只认 runConfig.Route，传入 modelRouteFn 即切到真实 Host 模型路由。
+	switch *flagRouteMode {
+	case "rule":
+		// 保持 nil：routeRequest 走 ruleRoute 离线基线
+	case "model":
+		route, err := modelRouteFn(metered, defaultContracts, *flagMinConf, rc.RouteRetry)
+		if err != nil {
+			return nil, err
+		}
+		rc.Route = route
+	default:
+		return nil, fmt.Errorf("未知路由实现 %q，可选 rule / model", *flagRouteMode)
+	}
+	return rc, nil
 }
 
 const (
@@ -169,6 +189,6 @@ func printSupTrace(t *SupTrace) {
 			fmt.Printf("  - span%d<-%d %s%s status=%s %s\n", s.ID, s.ParentID, s.Phase, mark, s.Status, s.Duration)
 		}
 	}
-	p, c, n := t.Usage.snapshot()
-	fmt.Printf("[usage] prompt=%d completion=%d calls=%d\n", p, c, n)
+	u := t.UsageSnapshot()
+	fmt.Printf("[usage] prompt=%d completion=%d calls=%d total=%d\n", u.Prompt, u.Completion, u.Calls, u.total())
 }

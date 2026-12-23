@@ -73,11 +73,27 @@ func newChatModel(ctx context.Context, temp *float32) (model.ChatModel, error) {
 
 // ── token 记账 ──────────────────────────────────────────────────────
 
+// usageSnapshot 冻结的用量快照（value 语义，run 结束后不再随累计账本变化）。
+type usageSnapshot struct {
+	Prompt     int `json:"prompt"`
+	Completion int `json:"completion"`
+	Calls      int `json:"calls"`
+}
+
+func (s usageSnapshot) total() int { return s.Prompt + s.Completion }
+
 type usageAccum struct {
 	mu         sync.Mutex
 	prompt     int
 	completion int
 	calls      int
+	parent     *usageAccum // 可选：子账本记账时同步汇总到父账本（进程级累计）
+}
+
+// newChildUsage 创建挂在 parent 下的单次 run 子账本。
+// 子账本只记本 run 的增量，parent 保留跨 run 累计；并发 run 各自持有独立子账本，不互相污染。
+func newChildUsage(parent *usageAccum) *usageAccum {
+	return &usageAccum{parent: parent}
 }
 
 func (u *usageAccum) add(p, c int) {
@@ -85,27 +101,42 @@ func (u *usageAccum) add(p, c int) {
 		return
 	}
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	u.prompt += p
 	u.completion += c
 	u.calls++
+	parent := u.parent
+	u.mu.Unlock()
+	if parent != nil {
+		parent.add(p, c)
+	}
 }
 
-func (u *usageAccum) snapshot() (int, int, int) {
+func (u *usageAccum) snapshot() usageSnapshot {
 	if u == nil {
-		return 0, 0, 0
+		return usageSnapshot{}
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.prompt, u.completion, u.calls
+	return usageSnapshot{Prompt: u.prompt, Completion: u.completion, Calls: u.calls}
 }
 
-func (u *usageAccum) total() int {
-	p, c, _ := u.snapshot()
-	return p + c
+func (u *usageAccum) total() int { return u.snapshot().total() }
+
+type usageCtxKey struct{}
+
+func withUsage(ctx context.Context, u *usageAccum) context.Context {
+	return context.WithValue(ctx, usageCtxKey{}, u)
+}
+
+func usageFromCtx(ctx context.Context) *usageAccum {
+	if u, ok := ctx.Value(usageCtxKey{}).(*usageAccum); ok {
+		return u
+	}
+	return nil
 }
 
 // meteredModel 包装 ToolCallingChatModel，从 ResponseMeta.Usage 记真实账。
+// 优先记入 ctx 中的单次 run 子账本；无 ctx 账本时退回构造期注入的 usage。
 type meteredModel struct {
 	model.ToolCallingChatModel
 	usage *usageAccum
@@ -114,7 +145,11 @@ type meteredModel struct {
 func (m *meteredModel) Generate(ctx context.Context, in []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	resp, err := m.ToolCallingChatModel.Generate(ctx, in, opts...)
 	if err == nil && resp != nil && resp.ResponseMeta != nil && resp.ResponseMeta.Usage != nil {
-		m.usage.add(resp.ResponseMeta.Usage.PromptTokens, resp.ResponseMeta.Usage.CompletionTokens)
+		u := usageFromCtx(ctx)
+		if u == nil {
+			u = m.usage
+		}
+		u.add(resp.ResponseMeta.Usage.PromptTokens, resp.ResponseMeta.Usage.CompletionTokens)
 	}
 	return resp, err
 }

@@ -35,11 +35,9 @@ type runConfig struct {
 	MinConfidence    float64
 	RouteRetry       int
 	SpecialistTimeout time.Duration
-	MaxSteps         int
-	MaxTokens        int
-	MaxPerExpert     int
-	BreakerThreshold int
-	BreakerCooldown  time.Duration
+	MaxSteps          int
+	MaxTokens         int
+	MaxPerExpert      int
 	MaxSpecialistStep int
 
 	// 可注入函数（nil 用默认真实实现）
@@ -81,7 +79,7 @@ func routeRequest(ctx context.Context, rc *runConfig, req supRequest) (routeDeci
 		d, err = rc.Route(ctx, req)
 	} else {
 		// 默认规则路由：契约可判定、无需 LLM，保证离线可跑；
-		// 生产可注入 routeViaModel 包装的真实 Host 模型路由。
+		// 生产用 modelRouteFn(meteredHost, contracts, minConfidence, retry) 包装 routeViaModel 注入 rc.Route。
 		d, err = ruleRoute(routeContext{Contracts: rc.Contracts, MinConfidence: rc.MinConfidence}, req.Question)
 	}
 	if err != nil {
@@ -111,23 +109,31 @@ func guardFromCtx(ctx context.Context) *LoopGuard {
 
 // run 执行一次完整的多 Agent 流程。
 func run(ctx context.Context, rc *runConfig, runID, question string) (supervisorReply, *SupTrace, error) {
-	rc.RunID = runID
-	rc.Question = question
-	tr := newSupTrace(runID, rc.Usage)
+	// 浅拷贝 runConfig：RunID/Question 是请求级字段，不回写共享 rc，
+	// 保证并发 run 共享 specialists / Usage 父账本时不互相污染。
+	runRC := *rc
+	runRC.RunID = runID
+	runRC.Question = question
+	// 单次 run 独立子账本：模型经 ctx 记账，同时汇总到 rc.Usage（进程级累计）。
+	// 并发 run 互不污染，LoopGuard 的 token 预算也按本次 run 计算。
+	runUsage := newChildUsage(rc.Usage)
+	tr := newSupTrace(runID, runUsage)
+	defer attachTraceUsage(tr) // 成功与失败路径都冻结本次增量快照
 	ctx = withSupTrace(ctx, tr)
 	ctx = withRequestContext(ctx, rc.ReqCtx)
-	guard := newLoopGuard(rc.MaxSteps, rc.MaxTokens, rc.MaxPerExpert, rc.Usage)
+	ctx = withUsage(ctx, runUsage)
+	guard := newLoopGuard(rc.MaxSteps, rc.MaxTokens, rc.MaxPerExpert, runUsage)
 	ctx = withGuard(ctx, guard)
 
-	// 每个 run 重置专家熔断状态？否——熔断跨 run 才有意义（持续故障的专家应被隔离）。
-	// 熔断状态挂在 specialist 上，由调用方决定生命周期；这里只确保已初始化。
+	// 熔断状态挂在 specialist 上、跨 run 共享，必须在组装期初始化。
+	// run() 只读校验不写回，避免并发首个 run 对共享字段产生写竞态。
 	for _, s := range rc.specialists {
 		if s.Breaker == nil {
-			s.Breaker = newBreaker(rc.BreakerThreshold, rc.BreakerCooldown)
+			return supervisorReply{}, tr, fmt.Errorf("专家 %s 未初始化 Breaker，请在组装期调用 newBreaker", s.Name)
 		}
 	}
 
-	graph, err := buildSupervisorGraph(rc)
+	graph, err := buildSupervisorGraph(&runRC)
 	if err != nil {
 		return supervisorReply{}, tr, err
 	}
@@ -135,16 +141,10 @@ func run(ctx context.Context, rc *runConfig, runID, question string) (supervisor
 	if err != nil {
 		return supervisorReply{}, tr, err
 	}
-	if err := attachTraceUsage(tr); err != nil {
-		return reply, tr, err
-	}
 	return reply, tr, nil
 }
 
-// attachTraceUsage 占位：把 usage 快照挂到 trace（usage 指针已共享，这里仅做一致性检查）。
-func attachTraceUsage(tr *SupTrace) error {
-	if tr == nil {
-		return fmt.Errorf("trace 为空")
-	}
-	return nil
+// attachTraceUsage 在 run 结束时把单次 run 的 usage 增量快照冻结到 trace。
+func attachTraceUsage(tr *SupTrace) {
+	tr.FreezeUsage()
 }

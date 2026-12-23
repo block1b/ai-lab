@@ -3,6 +3,7 @@
 // 不用 Eino host 包的黑盒 MultiAgent（它把路由编成内部图，无法插入评测/兜底/循环检测），
 // 而是自建线性图：路由决策 → 专家并发派发（节点内 goroutine）→ 基于 evidence 汇总。
 // 所有运行态经 context 传递（trace / runConfig），不用闭包单例，天然并发隔离。
+// routeNode 通过 runConfig.Route 注入路由实现：nil 走 ruleRoute，生产注入 modelRouteFn 走真实 Host 模型。
 package main
 
 import (
@@ -21,7 +22,12 @@ func buildSupervisorGraph(rc *runConfig) (compose.Runnable[supRequest, superviso
 	dispatchNode := compose.InvokableLambda(func(ctx context.Context, decision routeDecision) ([]*expertResult, error) {
 		guard := guardFromCtx(ctx)
 		if guard == nil {
-			guard = newLoopGuard(rc.MaxSteps, rc.MaxTokens, rc.MaxPerExpert, rc.Usage)
+			// 直接调用图而不经 run() 时，优先复用 trace 上的单次 run 子账本。
+			usage := rc.Usage
+			if tr := supTraceFromCtx(ctx); tr != nil && tr.Usage != nil {
+				usage = tr.Usage
+			}
+			guard = newLoopGuard(rc.MaxSteps, rc.MaxTokens, rc.MaxPerExpert, usage)
 		}
 		return dispatchSpecialists(ctx, rc, decision, hostSpanID, guard), nil
 	})

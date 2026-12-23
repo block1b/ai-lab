@@ -27,11 +27,14 @@ type routeInput struct {
 }
 
 // routeDecision 路由结果：confirmed 为是否高置信度确认派发。
+// Batches 为按契约 DependsOn 分好的派发批次（批内并发、批间串行）；
+// 为空时派发层回退为单批 Specialists。
 type routeDecision struct {
-	Specialists []string `json:"specialists"`
-	Reason      string   `json:"reason"`
-	Confidence  float64  `json:"confidence"`
-	Fallback    bool     `json:"fallback,omitempty"` // 走了兜底（反问或单专家）
+	Specialists []string   `json:"specialists"`
+	Batches     [][]string `json:"batches,omitempty"`
+	Reason      string     `json:"reason"`
+	Confidence  float64    `json:"confidence"`
+	Fallback    bool       `json:"fallback,omitempty"` // 走了兜底（反问或单专家）
 }
 
 // routeToolSchema 从 struct 反射 schema，构造 ToolInfo 供 WithTools 绑定。
@@ -55,7 +58,7 @@ func buildHostPrompt(contracts []RouteContract, minConfidence float64) string {
 	}
 	fmt.Fprintf(&b, "一次可派多个专家（无依赖则并发）。%s\n",
 		"置信度低于 "+fmt.Sprintf("%.2f", minConfidence)+" 时，说明不确定原因，不要硬派。")
-	b.WriteString("只提交参数，不要在正文写 JSON。")
+	b.WriteString("必须通过调用 submit_route 工具提交 specialists/reason/confidence 三个参数，不要只在正文描述路由决策。")
 	return b.String()
 }
 
@@ -110,13 +113,16 @@ func routeViaModel(ctx context.Context, bound model.ToolCallingChatModel, contra
 	}
 	var lastErr error
 	for attempt := 0; attempt <= maxRetry; attempt++ {
-		resp, err := bound.Generate(ctx, msgs)
+		// 只绑定了 submit_route 一个工具，ToolChoiceForced 即强制走工具调用；
+		// 参数形状仍由 ToolInfo 的 JSON Schema 约束，parseRoute 再做业务校验。
+		resp, err := bound.Generate(ctx, msgs, model.WithToolChoice(schema.ToolChoiceForced))
 		if err != nil {
 			return routeDecision{}, err
 		}
 		in, perr := parseRoute(resp, valid)
 		if perr == nil {
-			return decide(routeInput{Specialists: in.Specialists, Reason: in.Reason, Confidence: in.Confidence}, minConfidence), nil
+			d := decide(routeInput{Specialists: in.Specialists, Reason: in.Reason, Confidence: in.Confidence}, minConfidence)
+			return withBatches(d, contracts), nil
 		}
 		lastErr = perr
 		msgs = append(msgs,
@@ -124,6 +130,30 @@ func routeViaModel(ctx context.Context, bound model.ToolCallingChatModel, contra
 			schema.UserMessage("上次 submit_route 未通过校验："+perr.Error()+"。请按专家契约重新提交。"))
 	}
 	return routeDecision{}, lastErr
+}
+
+// modelRouteFn 把真实 Host 模型路由包装成可注入 runConfig.Route 的函数。
+// 组装时一次性绑定 submit_route 严格 schema；每次 run 只传问题与阈值，
+// 因此 buildSupervisorGraph 的 routeNode 无需改动即可在规则路由与模型路由间切换。
+//
+// 生产用法（替代默认 ruleRoute）：
+//
+//	route, err := modelRouteFn(meteredHost, defaultContracts, 0.6, 1)
+//	if err != nil { return err }
+//	rc.Route = route
+func modelRouteFn(base model.ToolCallingChatModel, contracts []RouteContract,
+	minConfidence float64, maxRetry int) (routeFuncForRun, error) {
+	info, err := routeToolSchema()
+	if err != nil {
+		return nil, fmt.Errorf("生成 submit_route schema 失败: %w", err)
+	}
+	bound, err := base.WithTools([]*schema.ToolInfo{info})
+	if err != nil {
+		return nil, fmt.Errorf("Host 绑定 submit_route 失败: %w", err)
+	}
+	return func(ctx context.Context, req supRequest) (routeDecision, error) {
+		return routeViaModel(ctx, bound, contracts, req.Question, minConfidence, maxRetry)
+	}, nil
 }
 
 // decide 应用置信度阈值：低置信度不硬派，兜底给契约匹配度最高的单专家。

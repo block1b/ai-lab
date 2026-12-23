@@ -110,12 +110,31 @@ func defaultSpecialistFn(base model.ToolCallingChatModel, all map[string]tool.In
 	}
 }
 
-// dispatchSpecialists 并发派发所有选中专家，返回结构化结果（顺序按 specialists 稳定）。
+// dispatchSpecialists 按 decision.Batches 顺序派发：批内并发、批间串行。
+// 批间串行保证前一批写入黑板的 evidence 对后一批稳定可见（不靠时序竞态）。
+// Batches 为空时回退为单批并发，兼容未声明依赖的路由决策。
 func dispatchSpecialists(ctx context.Context, rc *runConfig, decision routeDecision,
 	hostSpan int, guard *LoopGuard) []*expertResult {
-	results := make([]*expertResult, len(decision.Specialists))
+	batches := decision.Batches
+	if len(batches) == 0 {
+		batches = [][]string{decision.Specialists}
+	}
+	var out []*expertResult
+	for i, batch := range batches {
+		if len(batch) == 0 {
+			continue
+		}
+		out = append(out, dispatchBatch(ctx, rc, batch, i+1, hostSpan, guard)...)
+	}
+	return out
+}
+
+// dispatchBatch 并发派发同一批专家，返回顺序按 names 声明稳定。
+func dispatchBatch(ctx context.Context, rc *runConfig, names []string, batch,
+	hostSpan int, guard *LoopGuard) []*expertResult {
+	results := make([]*expertResult, len(names))
 	var wg sync.WaitGroup
-	for i, name := range decision.Specialists {
+	for i, name := range names {
 		idx, expName := i, name
 		sp, ok := rc.specialistByName(expName)
 		if !ok {
@@ -125,7 +144,7 @@ func dispatchSpecialists(ctx context.Context, rc *runConfig, decision routeDecis
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[idx] = runOneSpecialist(ctx, rc, sp, hostSpan, guard)
+			results[idx] = runOneSpecialist(ctx, rc, sp, batch, hostSpan, guard)
 		}()
 	}
 	wg.Wait()
@@ -133,10 +152,11 @@ func dispatchSpecialists(ctx context.Context, rc *runConfig, decision routeDecis
 }
 
 // runOneSpecialist 单个专家的完整执行：护栏 → 熔断 → 超时调用 → 记账 → 黑板 → span。
-func runOneSpecialist(ctx context.Context, rc *runConfig, sp *specialist,
+func runOneSpecialist(ctx context.Context, rc *runConfig, sp *specialist, batch,
 	hostSpan int, guard *LoopGuard) *expertResult {
 	tr := supTraceFromCtx(ctx)
 	span := tr.NewSpan(hostSpan, "specialist", sp.Name, "dispatch")
+	span.Batch = batch
 	started := time.Now()
 	defer func() {
 		span.Duration = time.Since(started)
@@ -155,15 +175,17 @@ func runOneSpecialist(ctx context.Context, rc *runConfig, sp *specialist,
 	}
 	guard.Commit(sp.Name, 1)
 
-	// 2. 熔断状态：open 直接降级，不调专家。
+	// 2. 熔断门禁：open 冷却中或 half-open 已有在途探测时直接降级，不调专家。
 	if !sp.Breaker.Allow() {
+		reason := "熔断拒绝（状态 " + sp.Breaker.String() + "），冷却期内或探测进行中暂停调用"
 		span.Status = "degraded"
-		span.Error = "breaker open"
+		span.Error = "breaker rejected (" + sp.Breaker.String() + ")"
 		span.Degraded = true
-		return degradedResult(sp.Name, "熔断器打开（"+sp.Breaker.String()+"），冷却期内暂停调用")
+		return degradedResult(sp.Name, reason)
 	}
 
-	// 3. 并发超时：单专家卡住不拖垮整体。
+	// 3. 并发超时：单专家卡住不拖垮整体；panic 转成 error 走同一记账路径，
+	// 保证 half-open 探测位一定被 Record 释放，不会永久卡死。
 	callCtx, cancel := context.WithTimeout(ctx, rc.SpecialistTimeout)
 	defer cancel()
 	board := boardContext(rc.Blackboard, rc.RunID)
@@ -171,7 +193,7 @@ func runOneSpecialist(ctx context.Context, rc *runConfig, sp *specialist,
 	if fn == nil {
 		fn = rc.defaultSpecialistFn()
 	}
-	res, err := fn(callCtx, sp, rc.Question, board)
+	res, err := callSpecialistSafe(fn, callCtx, sp, rc.Question, board)
 	if err != nil {
 		sp.Breaker.Record(err)
 		span.Status = "error"
@@ -191,6 +213,18 @@ func runOneSpecialist(ctx context.Context, rc *runConfig, sp *specialist,
 		_ = rc.Blackboard.Write(rc.RunID, sp.Name+".finding", res.Evidence, sp.Name)
 	}
 	return res
+}
+
+// callSpecialistSafe 把专家实现里的 panic 转成 error，避免派发 goroutine 崩溃，
+// 并确保上层 Record 一定被调用以释放 half-open 探测位。
+func callSpecialistSafe(fn specialistFn, ctx context.Context, s *specialist,
+	question, board string) (res *expertResult, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			res, err = nil, fmt.Errorf("专家 %s panic: %v", s.Name, r)
+		}
+	}()
+	return fn(ctx, s, question, board)
 }
 
 // requestCtxKey 把权限上下文塞进 ctx，避免改 specialistFn 签名。

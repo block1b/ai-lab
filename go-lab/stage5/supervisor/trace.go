@@ -18,6 +18,7 @@ type Span struct {
 	ID         int           `json:"id"`
 	ParentID   int           `json:"parent_id"`   // host span 的 ParentID = 0
 	Phase      string        `json:"phase"`       // route / specialist / summarize / guard
+	Batch      int           `json:"batch,omitempty"` // 派发批次（1-based，单批为 1）
 	Specialist string        `json:"specialist"`  // 该 span 属于哪个专家（host 为空）
 	Name       string        `json:"name"`
 	Duration   time.Duration `json:"duration"`
@@ -27,18 +28,41 @@ type Span struct {
 	start      time.Time
 }
 
-// SupTrace 单次运行的轨迹，mu 保护并发 specialist span 写入。
+// SupTrace 单次运行的轨迹，mu 保护并发 specialist span 与冻结快照的读写。
 type SupTrace struct {
 	mu      sync.Mutex
 	RunID   string
 	Started time.Time
 	spans   []Span
 	nextID  int
-	Usage   *usageAccum
+	Usage   *usageAccum   // 本次 run 的实时子账本（共享指针，仅 run 内写入）
+	usage   usageSnapshot // run 结束时冻结的增量快照
 }
 
 func newSupTrace(runID string, usage *usageAccum) *SupTrace {
 	return &SupTrace{RunID: runID, Started: time.Now(), Usage: usage}
+}
+
+// FreezeUsage 冻结本次 run 的 token 增量快照，之后父账本继续累加也不再影响它。
+func (t *SupTrace) FreezeUsage() usageSnapshot {
+	if t == nil {
+		return usageSnapshot{}
+	}
+	s := t.Usage.snapshot()
+	t.mu.Lock()
+	t.usage = s
+	t.mu.Unlock()
+	return s
+}
+
+// UsageSnapshot 返回冻结的本次 run 增量快照。
+func (t *SupTrace) UsageSnapshot() usageSnapshot {
+	if t == nil {
+		return usageSnapshot{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.usage
 }
 
 // NewSpan 分配一个 span id，返回该 span 供后续 Finish 写回。

@@ -89,6 +89,57 @@ func TestDecideFallback(t *testing.T) {
 	}
 }
 
+func TestContractEvidence(t *testing.T) {
+	r, _ := contractByName(defaultContracts, "researcher")
+	c, _ := contractByName(defaultContracts, "calculator")
+	ev := r.Evidence("公司面临哪些风险？")
+	if len(ev.Hits) != 1 || ev.Hits[0] != "风险" || ev.Coverage <= 0 || ev.Strength <= 0 {
+		t.Fatalf("正常命中证据异常: %+v", ev)
+	}
+	longEv := r.Evidence("原文里关于客户集中度的段落")
+	if len(longEv.Hits) != 3 || longEv.Specificity != 1 || longEv.Strength <= ev.Strength {
+		t.Fatalf("长短语应比单词更强: %+v vs %+v", longEv, ev)
+	}
+	ex := c.Evidence("增长的原因是什么")
+	if ex.Excluded != "原因" || ex.Strength != 0 || len(ex.Hits) != 0 {
+		t.Fatalf("排除项应使强度归零: %+v", ex)
+	}
+	none := r.Evidence("2024 年营收是多少")
+	if len(none.Hits) != 0 || none.Strength != 0 {
+		t.Fatalf("未命中应强度归零: %+v", none)
+	}
+}
+
+func TestRuleRouteConfidence(t *testing.T) {
+	rc := routeContext{Contracts: defaultContracts, MinConfidence: 0.6}
+	// 实质命中：置信度应高于阈值，不兜底
+	d, err := ruleRoute(rc, "公司面临哪些风险？")
+	if err != nil || d.Fallback || d.Confidence < rc.MinConfidence || !sameSet(d.Specialists, []string{"researcher"}) {
+		t.Fatalf("实质命中应高置信度直派: %+v err=%v", d, err)
+	}
+	// 复合意图：两专家证据均充分，不兜底
+	d, err = ruleRoute(rc, "营收增长和风险分别如何")
+	if err != nil || d.Fallback || d.Confidence < rc.MinConfidence || !sameSet(d.Specialists, []string{"researcher", "calculator"}) {
+		t.Fatalf("复合意图应全派: %+v err=%v", d, err)
+	}
+	// 边缘擦词：长句只蹭到一个短词，置信度必须落到阈值下并经 decide 裁成单专家
+	weak := "请帮我从这份年度财报里面仔细找一找有没有关于风险方面的任何描述或者提示信息"
+	d, err = ruleRoute(rc, weak)
+	if err != nil || !d.Fallback || d.Confidence >= rc.MinConfidence || len(d.Specialists) != 1 {
+		t.Fatalf("边缘擦词应触发低置信度兜底: %+v err=%v", d, err)
+	}
+	// 无命中：0 置信度兜底
+	d, err = ruleRoute(rc, "今天天气怎么样")
+	if err != nil || !d.Fallback || d.Confidence != 0 || len(d.Specialists) != 0 {
+		t.Fatalf("无命中应空派兜底: %+v err=%v", d, err)
+	}
+	// 阈值确实生效：抬高阈值后，原本直派的命中也应转入兜底
+	d, err = ruleRoute(routeContext{Contracts: defaultContracts, MinConfidence: 0.9}, "公司面临哪些风险？")
+	if err != nil || !d.Fallback || len(d.Specialists) != 1 {
+		t.Fatalf("抬高阈值应触发兜底: %+v err=%v", d, err)
+	}
+}
+
 func TestRouteToolSchemaStrict(t *testing.T) {
 	info, err := routeToolSchema()
 	if err != nil {

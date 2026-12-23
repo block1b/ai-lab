@@ -26,10 +26,11 @@ type Breaker struct {
 	failures    int
 	successes   int // half-open 下连续成功数
 	threshold   int // 连续失败多少次打开
-	cooldown    time.Duration
-	halfSuccess int // half-open 下需连续成功多少次才复位
-	openedAt    time.Time
-	now         func() time.Time // 可注入时钟，便于单测
+	cooldown      time.Duration
+	halfSuccess   int // half-open 下需连续成功多少次才复位
+	openedAt      time.Time
+	probeInFlight bool // half-open 下是否已有探测在途，限制单探针
+	now           func() time.Time // 可注入时钟，便于单测
 }
 
 func newBreaker(threshold int, cooldown time.Duration) *Breaker {
@@ -45,25 +46,37 @@ func newBreaker(threshold int, cooldown time.Duration) *Breaker {
 	}
 }
 
-// Allow 返回本次调用是否被允许；open 状态下冷却到期会转为 half-open 放行一次。
+// Allow 返回本次调用是否被允许；open 状态下冷却到期转为 half-open 并占用唯一探测位。
+// half-open 期间只允许一个在途探测，其余并发调用直接拒绝，避免探测流量放大打挂刚恢复的下游。
+// 注意：Allow 有状态迁移副作用，不可当作纯查询使用；每次返回 true 都必须配对一次 Record。
 func (b *Breaker) Allow() bool {
 	if b == nil {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.state == breakerOpen {
+	switch b.state {
+	case breakerOpen:
 		if b.now().Sub(b.openedAt) >= b.cooldown {
 			b.state = breakerHalfOpen
 			b.successes = 0
+			b.probeInFlight = true
 			return true
 		}
 		return false
+	case breakerHalfOpen:
+		if b.probeInFlight {
+			return false
+		}
+		b.probeInFlight = true
+		return true
+	default: // closed
+		return true
 	}
-	return true
 }
 
-// Record 记录一次调用结果，驱动状态机迁移。
+// Record 记录一次调用结果，驱动状态机迁移；必须配对 Allow 的每次放行，
+// 尤其是 half-open 探测——否则 probeInFlight 不释放会永久拒绝后续探测。
 func (b *Breaker) Record(err error) {
 	if b == nil {
 		return
@@ -72,6 +85,7 @@ func (b *Breaker) Record(err error) {
 	defer b.mu.Unlock()
 	if err == nil {
 		if b.state == breakerHalfOpen {
+			b.probeInFlight = false
 			b.successes++
 			if b.successes >= b.halfSuccess {
 				b.state = breakerClosed
@@ -88,12 +102,14 @@ func (b *Breaker) Record(err error) {
 		b.state = breakerOpen
 		b.openedAt = b.now()
 		b.successes = 0
+		b.probeInFlight = false
 		return
 	}
 	b.failures++
 	if b.failures >= b.threshold {
 		b.state = breakerOpen
 		b.openedAt = b.now()
+		b.probeInFlight = false
 	}
 }
 

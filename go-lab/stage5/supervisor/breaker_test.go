@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -58,6 +59,68 @@ func TestBreakerSuccessResetsFailures(t *testing.T) {
 	b.Record(errors.New("e"))
 	if b.State() != breakerClosed {
 		t.Fatal("成功应清零失败计数，不误开")
+	}
+}
+
+func TestBreakerHalfOpenSingleProbe(t *testing.T) {
+	b := newBreaker(1, 10*time.Millisecond)
+	clock := time.Now()
+	b.now = func() time.Time { return clock }
+	b.Record(errors.New("e"))
+	clock = clock.Add(20 * time.Millisecond)
+
+	const n = 16
+	allowed := make([]bool, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			allowed[idx] = b.Allow()
+		}(i)
+	}
+	wg.Wait()
+	count := 0
+	for _, ok := range allowed {
+		if ok {
+			count++
+		}
+	}
+	if count != 1 || b.State() != breakerHalfOpen {
+		t.Fatalf("half-open 并发应恰好放行 1 个探测: allowed=%d state=%v", count, b.State())
+	}
+	if b.Allow() {
+		t.Fatal("探测未 Record 时不应再放行")
+	}
+	b.Record(nil)
+	if b.State() != breakerClosed {
+		t.Fatalf("探测成功应复位 closed: %v", b.State())
+	}
+	if !b.Allow() {
+		t.Fatal("复位后应恢复放行")
+	}
+}
+
+func TestBreakerProbeFailureResetsInFlight(t *testing.T) {
+	b := newBreaker(1, 10*time.Millisecond)
+	clock := time.Now()
+	b.now = func() time.Time { return clock }
+	b.Record(errors.New("e"))
+	clock = clock.Add(20 * time.Millisecond)
+	if !b.Allow() || b.Allow() {
+		t.Fatal("首次放行后探测在途应拒绝第二次")
+	}
+	b.Record(errors.New("probe failed"))
+	if b.State() != breakerOpen || !b.openedAt.Equal(clock) {
+		t.Fatalf("探测失败应回 open 并重置冷却起点: state=%v openedAt=%v", b.State(), b.openedAt)
+	}
+	clock = clock.Add(20 * time.Millisecond)
+	if !b.Allow() {
+		t.Fatal("重新冷却到期后应允许新探测")
+	}
+	b.Record(nil)
+	if b.State() != breakerClosed {
+		t.Fatalf("新探测成功应复位 closed: %v", b.State())
 	}
 }
 
