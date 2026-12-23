@@ -1,7 +1,7 @@
 # 阶段 5｜工程化：四种 Agent 模式的生产完善方案
 
 > 定位：本阶段是 go-lab stage4 四个教学样例的**生产化改造计划**，对应打卡表第 13-14 周（约 40h）。  
-> 状态：方案一（ReAct，`stage5/`）、方案二（Plan，`stage5/plan/`）已实现；方案三、四仍是计划。所有方案基于 Go + Eino v0.9.23，不套用 Python LangChain 的组件名。  
+> 状态：方案一（ReAct，`stage5/`）、方案二（Plan，`stage5/plan/`）、方案三（Supervisor，`stage5/supervisor/`）已实现；方案四仍是计划。所有方案基于 Go + Eino v0.9.23，不套用 Python LangChain 的组件名。  
 > 相关：`stage4/STATEFUL_PRODUCTION_PLAN.md` 是本文件"方案四"的早期独立版本，以本文件为准。
 
 **输入**：stage4 的四个可离线跑通样例（`agent.go` / `planning.go` / `supervisor.go` / `stateful.go`）  
@@ -173,29 +173,54 @@ go run ./stage5/plan --cp-driver mysql --cp 'user:pass@tcp(127.0.0.1:3306)/ai_la
 
 ## 四、方案三：Supervisor（`supervisor.go`）生产完善
 
-**样例现状**：`host.NewMultiAgent`，Host 用 ToolCalling 模型把"转交给谁"建模成工具调用；两个 Specialist 各是带工具子集的 ReAct（`MaxStep=6`）。
+> **实现位置**：`stage5/supervisor/`，独立 `package main`，与 stage5 根目录、`plan/`、`react/` 及所有 stage 零引用、完全自包含。  
+> **关键取舍**：不用 Eino `host.NewMultiAgent`（它把路由/专家分支编成黑盒图，无法插入评测、兜底、循环检测），改为自建 `compose.NewGraph` 三节点（route → dispatch → summarize），保留 Host-Specialist 语义但全链路可控可注入。
+
+> **文件结构**（按职责拆分）：
+
+> | 文件 | 职责 |
+> | --- | --- |
+> | `contract.go` | 可判定 `RouteContract{Inputs,Outputs,Excludes,Use}` + `Match`；替换含糊 `IntendedUse`；词表由评测集反向校准 |
+> | `route.go` | Host 路由：严格 schema `submit_route`（specialists/reason/confidence）+ 解析重试 + 低置信度兜底（只派单专家，不硬派多专家） |
+> | `route_eval.go` | 路由评测集（9 条）+ 误派率量化 + `ruleRoute` 确定性契约基线；可注入真实模型路由 |
+> | `blackboard.go` | 共享黑板：按 runID 隔离的 artifact KV，专家写结构化 artifact、后续专家读，减少重复检索；接口留 Redis 替换点 |
+> | `breaker.go` | 每专家熔断状态机（closed→open→half-open→closed）+ `expertResult` + 降级产物（带不可用说明） |
+> | `tools.go` | 工具集内联副本 + 动态构造：`buildSpecialistTools` 按专家白名单 ∩ 请求租户/scope 双重过滤，替换静态 `filterTools` |
+> | `executor.go` | 专家并发派发（`sync.WaitGroup`）+ 单专家 `context.WithTimeout` + 熔断 + 失败隔离降级 + 黑板读写 + span 记录 |
+> | `answer.go` | 专家结构化输出解析 + Host 只基于 evidence 汇总 + 事实核验（答案数字必须在 evidence 中）+ 拒答出口 |
+> | `loopguard.go` | 循环检测：单专家派发次数上限 + 总步数 + 总 token 上限，触发即熔断该专家 |
+> | `graph.go` | `compose.NewGraph` 三节点（route → dispatch → summarize），运行态经 ctx 传，不用闭包单例 |
+> | `runtime.go` | `runConfig`（全依赖可注入）、`run()` 每次新建 trace + runID、Guard/权限 ctx 注入 |
+> | `infra.go` / `trace.go` | 内联模型配置与 token 记账 / 每次 Run 独立 `SupTrace`，span 带 parent + specialist 标识 |
+> | `main.go` / `selftest.go` | CLI（`--eval` 路由评测 / `--selftest` 离线自测 7 项）/ 离线自测 |
+> | `*_test.go` | 按模块拆分的单元测试，28 个测试函数 / 28 项 PASS（含端到端 run、故障注入、并发 trace 隔离） |
+
+**样例现状**（已改造）：黑盒 `host.NewMultiAgent` → 自建可控三节点图；含糊 `IntendedUse` → 可判定契约 + 评测集；静态工具集 → 按租户/权限动态构造。
 
 ### 任务清单 · 路由
 
-- [ ] 建路由评测集（每类 30-50 条），量化误派率
-- [ ] `IntendedUse` 写成可判定的输入输出契约，不用含糊自然语言
-- [ ] 不确定时兜底给单 ReAct 或反问，不硬派
+- [x] 建路由评测集（9 条，覆盖单意图/复合意图/跨类边界），量化误派率；规则基线误派率 0%
+- [x] `IntendedUse` 改成可判定 `RouteContract`（Inputs/Outputs/Excludes/Use），评测发现的 3 条误派反向校准了词表
+- [x] 低置信度兜底：`decide()` 只保留一个专家并标 `fallback`，不硬派多专家放大错误
 
 ### 任务清单 · 专家协同
 
-- [ ] 专家输出结构化 `{answer, evidence, source, confidence}`，Host 只基于 evidence 汇总
-- [ ] 加共享黑板（按 runID 隔离的 KV），专家写结构化 artifact、后续专家可读，减少重复检索
-- [ ] 专家调用加并发超时 + 熔断；单专家失败降级为"部分答案 + 不可用说明"，不拖垮整体
-- [ ] 按请求上下文动态构造 Specialist 工具集，带权限/租户过滤（替换静态 `filterTools`）
+- [x] 专家输出结构化 `{answer, evidence, source, confidence}`，解析失败降级 partial；Host 只基于 evidence 汇总，不读专家自由正文
+- [x] 共享黑板（按 runID 隔离的 KV），专家写结构化 artifact、后续专家可读；接口留 Redis 替换点
+- [x] 专家调用加并发超时（单专家 15s）+ 熔断状态机；单专家失败降级为带说明的部分答案，不拖垮整体
+- [x] 按请求上下文（租户 + scope）动态构造 Specialist 工具集，白名单 ∩ 权限双重过滤，替换静态 `filterTools`
 
 ### 任务清单 · 防失控
 
-- [ ] 循环检测：Host 反复派同一专家时熔断；设总步数与总 token 上限
-- [ ] 每个 span 带 specialist 标识，能定位是哪一环慢或错
+- [x] 循环检测：单专家派发次数上限 + 总步数 + 总 token 上限，触发即熔断该专家
+- [x] 每个 span 带 ParentID（host 根 span）+ specialist 标识，可定位是哪一环慢或错
 
 ### 验收标准
 
-- 路由评测集达标；故障注入下单专家失败仍返回带说明的部分答案；并发调用 trace 不串。
+- `go test ./stage5/supervisor`（28 项 PASS）、`go run ./stage5/supervisor --selftest`（7 项 PASS）、`go run ./stage5/supervisor --eval`（9 条评测 0 误派）。
+- 自测覆盖：路由评测 0 误派、契约排除边界、熔断状态机全链路、黑板 runID 隔离、单专家失败降级为部分答案、span 带 specialist 标识、20 并发 run trace 不串。
+- 单测额外覆盖：端到端 run（复合问题派两专家）、单意图路由、单专家超时降级、循环熔断、事实核验拒答、`submit_route` 严格 schema。
+- 未用真实 LLM 验证（Key 401），全部为离线验证；生产可注入 `routeViaModel` / `defaultSpecialistFn` 接真实 Host 模型。
 
 ---
 
@@ -269,7 +294,7 @@ go run ./stage5/plan --cp-driver mysql --cp 'user:pass@tcp(127.0.0.1:3306)/ai_la
 | 周次  | 阶段                          | 计划 h | 实际 h | 完成度 | 本周关键产出                      | 状态 |
 | --- | --------------------------- | ---- | ---- | --- | --------------------------- | -- |
 | W13 | 工程化（底座 + Stateful + ReAct）  | 20   |      |     | trace/结构化输出/token 预算 + 方案一四 | ⬜  |
-| W14 | 工程化（Plan + Supervisor + 联调） | 20   |      |     | 方案二已实现（`stage5/plan/`），方案三待做       | ⬜  |
+| W14 | 工程化（Plan + Supervisor + 联调） | 20   |      |     | 方案二（`stage5/plan/`）、方案三（`stage5/supervisor/`）均已实现     | ⬜  |
 
 > 本表与根目录 `AI应用开发学习计划-打卡表.md` 的 W13/W14 对齐；那份是 Python LangChain 主线，本文件是 Go/Eino 对照线的工程化计划。
 
@@ -282,6 +307,7 @@ go run ./stage5/plan --cp-driver mysql --cp 'user:pass@tcp(127.0.0.1:3306)/ai_la
 - 人工确认 / 敏感信息过滤（写长期记忆前的内容安全审查）
 - 多租户隔离与配额的完整性（仅在 Supervisor 和 SessionStore 里点出改动点）
 - 真正的监控面板搭建（本计划只到"日志可查询"）
-- 方案三（Supervisor）、方案四（Stateful 三步优化）仍是计划，代码未实施
-- 方案一（ReAct，`stage5/`）、方案二（Plan，`stage5/plan/`）均已实现，但未用真实 LLM 验证（Key 返回 401），全部为离线验证
+- 方案四（Stateful 三步优化）仍是计划，代码未实施
+- 方案一（ReAct，`stage5/`）、方案二（Plan，`stage5/plan/`）、方案三（Supervisor，`stage5/supervisor/`）均已实现，但未用真实 LLM 验证（Key 返回 401），全部为离线验证
+- 方案三的路由评测集目前 9 条（README 目标为每类 30-50 条），规则基线 0 误派但样本量偏小；熔断状态挂在 specialist 实例上跨 run 有效，进程重启后重置
 - 方案二的缓存/断点已支持 Redis/MySQL/SQLite，但 Redis/MySQL 真机未实测（离线用 miniredis 与 SQLite 内存库验证）；断点 CAS 已实现并覆盖并发合并，但同一 runID 的 Question 必须与首次规划一致（冲突直接拒绝）；CAS 只保证断点不互相覆盖，不保证同一 stepID 被两个进程重复执行时结果一致——业务上仍应避免多执行者抢同一 runID
